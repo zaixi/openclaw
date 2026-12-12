@@ -1,4 +1,11 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { createWebSearchTestProvider } from "../test-utils/web-provider-runtime.test-helpers.js";
+
+const warn = vi.hoisted(() => vi.fn());
+vi.mock("../logging/subsystem.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../logging/subsystem.js")>()),
+  createSubsystemLogger: () => ({ warn, info: vi.fn(), error: vi.fn(), debug: vi.fn() }),
+}));
 
 const { loadPluginManifestRegistryMock } = vi.hoisted(() => ({
   loadPluginManifestRegistryMock: vi.fn(() => {
@@ -6,54 +13,75 @@ const { loadPluginManifestRegistryMock } = vi.hoisted(() => ({
   }),
 }));
 
-vi.mock("./manifest-registry.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("./manifest-registry.js")>();
-  return {
-    ...actual,
-    loadPluginManifestRegistry: loadPluginManifestRegistryMock,
-  };
-});
+const loadCandidates = vi.hoisted(() =>
+  vi.fn<(params: { dirName: string; artifactCandidates: readonly string[] }) => object | null>(),
+);
 
-import { resolveBundledExplicitRuntimeWebSearchProvidersFromPublicArtifacts as resolveExplicitRuntimeWebSearchProviders } from "./web-provider-public-artifacts.explicit.js";
+vi.mock("./manifest-registry.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./manifest-registry.js")>()),
+  loadPluginManifestRegistryCore: loadPluginManifestRegistryMock,
+}));
+
+vi.mock("./public-surface-loader.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./public-surface-loader.js")>()),
+  loadBundledPluginPublicArtifactModuleFromCandidatesSync: loadCandidates,
+}));
+
 import {
-  resolveBundledWebFetchProvidersFromPublicArtifacts,
-  resolveBundledWebSearchProvidersFromPublicArtifacts,
+  resolveBundledWebFetchProvidersFromPublicArtifacts as resolveFetch,
+  resolveBundledWebSearchProvidersFromPublicArtifacts as resolveSearch,
 } from "./web-provider-public-artifacts.js";
 
-describe("web provider public artifacts explicit fast path", () => {
-  beforeEach(() => {
-    loadPluginManifestRegistryMock.mockClear();
-  });
+afterEach(() => expect(loadPluginManifestRegistryMock).not.toHaveBeenCalled());
+beforeEach(() => {
+  vi.clearAllMocks();
+  const makeProvider = (id: string, executable = false) =>
+    createWebSearchTestProvider({
+      pluginId: id,
+      id,
+      credentialPath: "plugins.entries.fixture.config.apiKey",
+      ...(executable ? {} : { createTool: () => null }),
+    });
+  const searchFactories = {
+    createFuzzpluginWebSearchProvider: () => {
+      throw new Error("fuzzplugin web provider factory failed");
+    },
+  };
+  const modules: Record<string, object> = {
+    "mockplugin/web-search-contract-api.js": {
+      ...searchFactories,
+      createMockpluginWebSearchProvider: () => makeProvider("mockplugin"),
+    },
+    "fuzzplugin/web-search-contract-api.js": searchFactories,
+    "firecrawl/web-fetch-contract-api.js": {
+      createFirecrawlWebFetchProvider: () => makeProvider("firecrawl"),
+    },
+    "firecrawl/web-fetch-provider.js": {
+      createFirecrawlWebFetchProvider: () => makeProvider("firecrawl", true),
+    },
+  };
+  loadCandidates.mockImplementation(
+    ({ dirName, artifactCandidates }) =>
+      artifactCandidates.map((name) => modules[`${dirName}/${name}`]).find(Boolean) ?? null,
+  );
+});
 
-  it("resolves bundled web search providers by explicit plugin id without manifest scans", () => {
-    const provider = resolveBundledWebSearchProvidersFromPublicArtifacts({
-      bundledAllowlistCompat: true,
-      onlyPluginIds: ["brave"],
-    })?.[0];
+it("skips throwing bundled web provider factories while preserving healthy siblings", () => {
+  expect(resolveSearch({ onlyPluginIds: ["mockplugin"] })).toEqual([
+    expect.objectContaining({ pluginId: "mockplugin", id: "mockplugin" }),
+  ]);
+  expect(warn).toHaveBeenCalledOnce();
+});
 
-    expect(provider?.pluginId).toBe("brave");
-    expect(provider?.createTool({ config: {} as never })).toBeNull();
-    expect(loadPluginManifestRegistryMock).not.toHaveBeenCalled();
-  });
+it("throws when every matching bundled web provider factory fails", () => {
+  expect(() => resolveSearch({ onlyPluginIds: ["fuzzplugin"] })).toThrow(
+    "Unable to initialize web providers for plugin fuzzplugin",
+  );
+  expect(warn).not.toHaveBeenCalled();
+});
 
-  it("resolves bundled runtime web search providers by explicit plugin id", () => {
-    const provider = resolveExplicitRuntimeWebSearchProviders({
-      onlyPluginIds: ["google"],
-    })?.[0];
-
-    expect(provider?.pluginId).toBe("google");
-    expect(provider?.createTool({ config: {} as never })).not.toBeNull();
-    expect(loadPluginManifestRegistryMock).not.toHaveBeenCalled();
-  });
-
-  it("resolves bundled web fetch providers by explicit plugin id without manifest scans", () => {
-    const provider = resolveBundledWebFetchProvidersFromPublicArtifacts({
-      bundledAllowlistCompat: true,
-      onlyPluginIds: ["firecrawl"],
-    })?.[0];
-
-    expect(provider?.pluginId).toBe("firecrawl");
-    expect(provider?.createTool({ config: {} as never })).toBeNull();
-    expect(loadPluginManifestRegistryMock).not.toHaveBeenCalled();
-  });
+it("resolves explicit web-fetch-contract-api.js without manifest scans", () => {
+  const providers = resolveFetch({ onlyPluginIds: ["firecrawl"] });
+  expect(providers).toEqual([expect.objectContaining({ pluginId: "firecrawl" })]);
+  expect(providers?.[0]?.createTool({ config: {} as never })).toBeNull();
 });

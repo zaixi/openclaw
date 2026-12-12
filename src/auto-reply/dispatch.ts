@@ -1,197 +1,437 @@
+/** Auto-reply dispatch orchestration, hook composition, and foreground delivery fencing. */
+import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
 import { normalizeChatType } from "../channels/chat-type.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
+import { isDiagnosticsEnabled } from "../infra/diagnostic-events.js";
 import {
-  deriveInboundMessageHookContext,
-  toPluginMessageContext,
-} from "../hooks/message-hook-mappers.js";
-import { getGlobalHookRunner } from "../plugins/hook-runner-global.js";
-import type { SilentReplyConversationType } from "../shared/silent-reply-policy.js";
+  measureDiagnosticsTimelineSpan,
+  measureDiagnosticsTimelineSpanSync,
+} from "../infra/diagnostics-timeline.js";
+import {
+  buildInboundReplyPayloadSendingBeforeDeliver,
+  buildLegacyInboundMessageSendingBeforeDeliver,
+  buildProjectedInboundMessageSendingBeforeDeliver,
+  type ReplyPayloadSuppressedObserver,
+} from "../infra/outbound/deliver-hooks.js";
+import { logMessageReceived } from "../logging/diagnostic.js";
+import { createKeyedFifoLeaseRegistry, type KeyedFifoLease } from "../shared/keyed-fifo-lease.js";
+import { observeAgentRunStart } from "./agent-run-start.js";
+import { resolveCommandTurnContext } from "./command-turn-context.js";
+import { resolveDetectedCommandTurnContext } from "./command-turn-detection.js";
+import { isActiveRunSafeCommandTurn } from "./commands-registry.js";
 import { withReplyDispatcher } from "./dispatch-dispatcher.js";
+import { dispatchGroupThread } from "./group-thread-dispatch.js";
+import { getReplyPayloadMetadata } from "./reply-payload.js";
+import type { CommandSessionMetadataChange } from "./reply/command-session-metadata.js";
 import { dispatchReplyFromConfig } from "./reply/dispatch-from-config.js";
-import type { DispatchFromConfigResult } from "./reply/dispatch-from-config.types.js";
-import type { GetReplyFromConfig } from "./reply/get-reply.types.js";
+import type {
+  DispatchFromConfigResult,
+  DispatchReplyFromConfig,
+} from "./reply/dispatch-from-config.types.js";
+import type {
+  InternalGetReplyFromConfig,
+  InternalGetReplyOptions,
+} from "./reply/get-reply.types.js";
 import { finalizeInboundContext } from "./reply/inbound-context.js";
 import {
+  composeReplyDispatchBeforeDeliver,
   createReplyDispatcher,
   createReplyDispatcherWithTyping,
+  markReplyDispatchBeforeDeliverDeadlineOwned,
   type ReplyDispatchBeforeDeliver,
   type ReplyDispatcherOptions,
-  type ReplyDispatcherWithTypingOptions,
 } from "./reply/reply-dispatcher.js";
-import type { ReplyDispatcher } from "./reply/reply-dispatcher.types.js";
+import type {
+  ReplyDispatcher,
+  ReplyDispatcherWithTypingOptions,
+} from "./reply/reply-dispatcher.types.js";
+import {
+  REPLY_OPERATION_RUN_STATE,
+  resolveReplyOperationRunState,
+  type ReplyOperationRunState,
+} from "./reply/reply-operation-run-state.js";
 import type { FinalizedMsgContext, MsgContext } from "./templating.js";
-import type { GetReplyOptions, ReplyPayload } from "./types.js";
 
-function resolveDispatcherSilentReplyContext(
+type InternalDispatchReplyOptions = Omit<
+  InternalGetReplyOptions,
+  "onBlockReply" | "onPreparedBlockReply"
+>;
+
+type ReplyPayloadRunState = {
+  runId?: string;
+};
+
+type InboundHookOwnership = {
+  messageSending: "legacy" | "projected" | "channel-delivery";
+  outboundHooks?: "enabled" | "disabled";
+  onReplyPayloadSuppressed?: ReplyPayloadSuppressedObserver;
+};
+
+function prepareInboundReplyHooks(
   ctx: MsgContext | FinalizedMsgContext,
-  cfg: OpenClawConfig,
+  replyOptions: InternalDispatchReplyOptions | undefined,
+  dispatcherOptions: ReplyDispatcherOptions,
+  ownership: InboundHookOwnership,
 ) {
-  const finalized = finalizeInboundContext(ctx);
-  const policySessionKey =
-    finalized.CommandSource === "native"
-      ? (finalized.CommandTargetSessionKey ?? finalized.SessionKey)
-      : finalized.SessionKey;
-  const chatType = normalizeChatType(finalized.ChatType);
-  const conversationType: SilentReplyConversationType | undefined =
-    finalized.CommandSource === "native" &&
-    finalized.CommandTargetSessionKey &&
-    finalized.CommandTargetSessionKey !== finalized.SessionKey
+  const replyPayloadRunState = { runId: replyOptions?.runId };
+  const replyPayloadBeforeDeliver =
+    ownership.outboundHooks === "disabled"
       ? undefined
-      : chatType === "direct"
-        ? "direct"
-        : chatType === "group" || chatType === "channel"
-          ? "group"
-          : undefined;
-  return {
-    cfg,
-    sessionKey: policySessionKey,
-    surface: finalized.Surface ?? finalized.Provider,
-    conversationType,
-  };
+      : buildInboundReplyPayloadSendingBeforeDeliver(
+          ctx,
+          replyPayloadRunState,
+          ownership.onReplyPayloadSuppressed,
+        );
+  const globalBeforeDeliver =
+    ownership.messageSending === "channel-delivery"
+      ? replyPayloadBeforeDeliver
+      : composeReplyDispatchBeforeDeliver(
+          replyPayloadBeforeDeliver,
+          ownership.messageSending === "projected"
+            ? buildProjectedInboundMessageSendingBeforeDeliver(ctx)
+            : buildLegacyInboundMessageSendingBeforeDeliver(ctx),
+        );
+  const beforeDeliver = dispatcherOptions.beforeDeliver
+    ? composeReplyDispatchBeforeDeliver(
+        { hook: dispatcherOptions.beforeDeliver, options: dispatcherOptions.beforeDeliverOptions },
+        replyPayloadBeforeDeliver,
+      )
+    : globalBeforeDeliver;
+  return { replyPayloadRunState, replyPayloadBeforeDeliver, beforeDeliver };
 }
 
-function resolveInboundReplyHookTarget(
-  finalized: FinalizedMsgContext,
-  hookCtx: ReturnType<typeof deriveInboundMessageHookContext>,
-): string {
-  if (typeof finalized.OriginatingTo === "string" && finalized.OriginatingTo.trim()) {
-    return finalized.OriginatingTo;
-  }
-  if (hookCtx.isGroup) {
-    return hookCtx.conversationId ?? hookCtx.to ?? hookCtx.from;
-  }
-  return hookCtx.from || hookCtx.conversationId || hookCtx.to || "";
-}
+const replyPayloadSendingDispatchers = new WeakSet<ReplyDispatcher>();
+const foregroundReplyLeases = createKeyedFifoLeaseRegistry(
+  Symbol.for("openclaw.foregroundReplyFences"),
+);
 
-function buildMessageSendingBeforeDeliver(
-  ctx: MsgContext | FinalizedMsgContext,
-): ReplyDispatchBeforeDeliver | undefined {
-  const hookRunner = getGlobalHookRunner();
-  if (!hookRunner?.hasHooks("message_sending")) {
+function resolveForegroundReplyOrderKey(finalized: FinalizedMsgContext): string | undefined {
+  const sessionKey = normalizeOptionalString(finalized.SessionKey);
+  const channel =
+    normalizeOptionalString(finalized.OriginatingChannel) ??
+    normalizeOptionalString(finalized.Surface) ??
+    normalizeOptionalString(finalized.Provider);
+  const target =
+    normalizeOptionalString(finalized.OriginatingTo) ??
+    normalizeOptionalString(finalized.NativeChannelId) ??
+    normalizeOptionalString(finalized.From) ??
+    normalizeOptionalString(finalized.To);
+
+  if (!sessionKey || !channel || !target) {
     return undefined;
   }
 
-  const finalized = finalizeInboundContext(ctx);
-  const hookCtx = deriveInboundMessageHookContext(finalized);
-  const replyTarget = resolveInboundReplyHookTarget(finalized, hookCtx);
-
-  return async (payload: ReplyPayload): Promise<ReplyPayload | null> => {
-    if (!payload.text) {
-      return payload;
-    }
-
-    const result = await hookRunner.runMessageSending(
-      { content: payload.text, to: replyTarget },
-      toPluginMessageContext(hookCtx),
-    );
-
-    if (result?.cancel) {
-      return null;
-    }
-    if (result?.content != null) {
-      return { ...payload, text: result.content };
-    }
-    return payload;
-  };
+  // JSON keeps the composite key unambiguous across account/session/channel ids.
+  return JSON.stringify([
+    "foreground",
+    channel,
+    normalizeOptionalString(finalized.AccountId) ?? "default",
+    sessionKey,
+    normalizeChatType(finalized.ChatType) ?? "unknown",
+    target,
+  ]);
 }
 
-export type DispatchInboundResult = DispatchFromConfigResult;
-export { withReplyDispatcher } from "./dispatch-dispatcher.js";
-
-function finalizeDispatchResult(
-  result: DispatchFromConfigResult,
-  dispatcher: ReplyDispatcher,
-): DispatchFromConfigResult {
-  const cancelledCounts = dispatcher.getCancelledCounts?.();
-  if (!cancelledCounts) {
-    return result;
+function reserveForegroundReplyLease(
+  finalized: FinalizedMsgContext,
+  cfg: OpenClawConfig,
+): KeyedFifoLease | undefined {
+  // Inspection/control commands are allowed beside an active run. They must
+  // not take a FIFO slot behind that run or /status stays silent until it ends.
+  if (
+    isActiveRunSafeCommandTurn({
+      commandTurn: resolveDetectedCommandTurnContext(finalized, cfg),
+      cfg,
+      provider: finalized.Provider ?? finalized.Surface,
+    })
+  ) {
+    return undefined;
   }
+  const key = resolveForegroundReplyOrderKey(finalized);
+  return key ? foregroundReplyLeases.reserve([key]) : undefined;
+}
 
-  const counts = {
-    tool: Math.max(0, result.counts.tool - cancelledCounts.tool),
-    block: Math.max(0, result.counts.block - cancelledCounts.block),
-    final: Math.max(0, result.counts.final - cancelledCounts.final),
-  };
+function installReplyPayloadSendingBeforeDeliver(
+  dispatcher: ReplyDispatcher,
+  ctx: MsgContext | FinalizedMsgContext,
+  runState: ReplyPayloadRunState,
+): void {
+  if (replyPayloadSendingDispatchers.has(dispatcher)) {
+    return;
+  }
+  const beforeDeliver = buildInboundReplyPayloadSendingBeforeDeliver(ctx, runState);
+  if (!beforeDeliver || !dispatcher.appendBeforeDeliver) {
+    return;
+  }
+  dispatcher.appendBeforeDeliver(beforeDeliver);
+  replyPayloadSendingDispatchers.add(dispatcher);
+}
+
+function markReplyPayloadSendingBeforeDeliverInstalled(
+  dispatcher: ReplyDispatcher,
+  beforeDeliver: ReplyDispatchBeforeDeliver | undefined,
+): void {
+  if (beforeDeliver) {
+    replyPayloadSendingDispatchers.add(dispatcher);
+  }
+}
+
+function buildDispatchTimelineAttributes(ctx: MsgContext | FinalizedMsgContext) {
+  const commandTurn = resolveCommandTurnContext(ctx);
   return {
-    queuedFinal: result.queuedFinal && counts.final > 0,
-    counts,
+    surface: ctx.Surface ?? ctx.Provider ?? "unknown",
+    hasSessionKey: ctx.SessionKey !== undefined || ctx.CommandTargetSessionKey !== undefined,
+    commandSource: commandTurn.source,
   };
 }
 
+type DispatchInboundResult = DispatchFromConfigResult;
+export { settleReplyDispatcher } from "./dispatch-dispatcher.js";
+
+/** Dispatches one finalized inbound message through reply resolution and queued delivery. */
 export async function dispatchInboundMessage(params: {
   ctx: MsgContext | FinalizedMsgContext;
   cfg: OpenClawConfig;
   dispatcher: ReplyDispatcher;
-  replyOptions?: Omit<GetReplyOptions, "onBlockReply">;
-  replyResolver?: GetReplyFromConfig;
+  toolsAllow?: string[];
+  replyOptions?: InternalDispatchReplyOptions;
+  replyResolver?: InternalGetReplyFromConfig;
+  dispatchReplyFromConfig?: DispatchReplyFromConfig;
+  onSessionMetadataChanges?: (changes: CommandSessionMetadataChange[]) => void;
+  replyPayloadRunState?: ReplyPayloadRunState;
+  /** Observe-only turns run the agent without entering outbound hook stages. */
+  outboundHooks?: "enabled" | "disabled";
+  onSettled?: () => void | Promise<void>;
 }): Promise<DispatchInboundResult> {
-  const finalized = finalizeInboundContext(params.ctx);
+  const replyOptions =
+    params.toolsAllow === undefined
+      ? params.replyOptions
+      : { ...params.replyOptions, toolsAllow: params.toolsAllow };
+  const replyPayloadRunState = params.replyPayloadRunState ?? {
+    runId: replyOptions?.runId,
+  };
+  const replyOptionsWithRunState: InternalDispatchReplyOptions = {
+    ...replyOptions,
+    ...observeAgentRunStart(replyOptions, (start) => {
+      replyPayloadRunState.runId = start.runId;
+    }),
+  };
+  const finalized = measureDiagnosticsTimelineSpanSync(
+    "auto_reply.finalize_context",
+    () => finalizeInboundContext(params.ctx),
+    {
+      phase: "agent-turn",
+      config: params.cfg,
+      attributes: buildDispatchTimelineAttributes(params.ctx),
+    },
+  );
+  if (isDiagnosticsEnabled(params.cfg)) {
+    logMessageReceived({
+      sessionKey: finalized.SessionKey,
+      channel: finalized.Surface ?? finalized.Provider,
+      chatId: finalized.To ?? finalized.From,
+      messageId: finalized.MessageSid ?? finalized.MessageSidFirst ?? finalized.MessageSidLast,
+      source: "dispatchInboundMessage",
+    });
+  }
+  if (params.outboundHooks !== "disabled") {
+    installReplyPayloadSendingBeforeDeliver(params.dispatcher, finalized, replyPayloadRunState);
+  }
+  let settledReceipt: DispatchFromConfigResult["settledReceipt"];
   const result = await withReplyDispatcher({
     dispatcher: params.dispatcher,
+    onSettled: params.onSettled,
     run: () =>
-      dispatchReplyFromConfig({
-        ctx: finalized,
-        cfg: params.cfg,
-        dispatcher: params.dispatcher,
-        replyOptions: params.replyOptions,
-        replyResolver: params.replyResolver,
-      }),
+      measureDiagnosticsTimelineSpan(
+        "auto_reply.dispatch_reply_from_config",
+        async () => {
+          const dispatch = params.dispatchReplyFromConfig ?? dispatchReplyFromConfig;
+          const request = {
+            ctx: finalized,
+            cfg: params.cfg,
+            dispatcher: params.dispatcher,
+            replyOptions: replyOptionsWithRunState,
+            replyResolver: params.replyResolver,
+            onSessionMetadataChanges: params.onSessionMetadataChanges,
+          };
+          return (await dispatchGroupThread(request, dispatch)) ?? (await dispatch(request));
+        },
+        {
+          phase: "agent-turn",
+          config: params.cfg,
+          attributes: buildDispatchTimelineAttributes(finalized),
+        },
+      ),
+    onSettledReceipt: (receipt) => {
+      settledReceipt = receipt;
+    },
   });
-  return finalizeDispatchResult(result, params.dispatcher);
+  return settledReceipt ? { ...result, settledReceipt } : result;
 }
 
-export async function dispatchInboundMessageWithBufferedDispatcher(params: {
-  ctx: MsgContext | FinalizedMsgContext;
-  cfg: OpenClawConfig;
+type BufferedInboundDispatcherParams = Omit<
+  Parameters<typeof dispatchInboundMessage>[0],
+  "dispatcher" | "replyPayloadRunState" | "outboundHooks" | "onSettled"
+> & {
   dispatcherOptions: ReplyDispatcherWithTypingOptions;
-  replyOptions?: Omit<GetReplyOptions, "onBlockReply">;
-  replyResolver?: GetReplyFromConfig;
-}): Promise<DispatchInboundResult> {
-  const silentReplyContext = resolveDispatcherSilentReplyContext(params.ctx, params.cfg);
-  const beforeDeliver =
-    params.dispatcherOptions.beforeDeliver ?? buildMessageSendingBeforeDeliver(params.ctx);
+};
+
+async function dispatchInboundMessageWithBufferedDispatcherCore(
+  params: BufferedInboundDispatcherParams,
+  ownership: InboundHookOwnership,
+): Promise<DispatchInboundResult> {
+  const finalized = finalizeInboundContext(params.ctx);
+  const foregroundReplyLease = reserveForegroundReplyLease(finalized, params.cfg);
+  const replyOperationRunState: ReplyOperationRunState =
+    resolveReplyOperationRunState(params.replyOptions) ?? {};
+  let queueAdmissionNoticeDispatched = false;
+  let settledDeliveries = Promise.resolve();
+  const settleDeliveries = () =>
+    (settledDeliveries = settledDeliveries.then(async () => {
+      const { onSettled, onFreshSettledDelivery } = params.dispatcherOptions;
+      if (!onSettled && !onFreshSettledDelivery) {
+        return;
+      }
+      const lease =
+        replyOperationRunState.questionInputHandled || queueAdmissionNoticeDispatched
+          ? undefined
+          : foregroundReplyLease;
+      await lease?.wait();
+      await onSettled?.();
+      await onFreshSettledDelivery?.();
+    }));
+  const {
+    replyPayloadRunState,
+    replyPayloadBeforeDeliver,
+    beforeDeliver: configuredBeforeDeliver,
+  } = prepareInboundReplyHooks(finalized, params.replyOptions, params.dispatcherOptions, ownership);
+  const beforeDeliver: ReplyDispatchBeforeDeliver | undefined =
+    foregroundReplyLease || configuredBeforeDeliver
+      ? markReplyDispatchBeforeDeliverDeadlineOwned(async (payload, info) => {
+          const queueAdmissionNotice =
+            getReplyPayloadMetadata(payload)?.queueAdmissionNotice !== undefined;
+          queueAdmissionNoticeDispatched ||= queueAdmissionNotice;
+          // Runtime queue acknowledgments and question responses must reach the requester
+          // while the preceding turn is still active. Ordinary output retains its fence.
+          if (!replyOperationRunState.questionInputHandled && !queueAdmissionNotice) {
+            await foregroundReplyLease?.wait();
+          }
+          return configuredBeforeDeliver ? await configuredBeforeDeliver(payload, info) : payload;
+        })
+      : undefined;
   const { dispatcher, replyOptions, markDispatchIdle, markRunComplete } =
     createReplyDispatcherWithTyping({
       ...params.dispatcherOptions,
       beforeDeliver,
-      silentReplyContext: params.dispatcherOptions.silentReplyContext ?? silentReplyContext,
+      onSettled: settleDeliveries,
+      onFreshSettledDelivery: undefined,
     });
+  const onTypingController = params.replyOptions?.onTypingController
+    ? (typing: Parameters<NonNullable<typeof params.replyOptions.onTypingController>>[0]) => {
+        replyOptions.onTypingController?.(typing);
+        params.replyOptions?.onTypingController?.(typing);
+      }
+    : replyOptions.onTypingController;
+  markReplyPayloadSendingBeforeDeliverInstalled(dispatcher, replyPayloadBeforeDeliver);
   try {
     return await dispatchInboundMessage({
-      ctx: params.ctx,
+      ctx: finalized,
       cfg: params.cfg,
       dispatcher,
+      toolsAllow: params.toolsAllow,
       replyResolver: params.replyResolver,
+      dispatchReplyFromConfig: params.dispatchReplyFromConfig,
       replyOptions: {
         ...params.replyOptions,
         ...replyOptions,
+        onTypingController,
+        [REPLY_OPERATION_RUN_STATE]: replyOperationRunState,
       },
+      replyPayloadRunState,
+      outboundHooks: ownership.outboundHooks,
+      onSessionMetadataChanges: params.onSessionMetadataChanges,
     });
   } finally {
-    markRunComplete();
-    markDispatchIdle();
+    try {
+      await settledDeliveries;
+    } finally {
+      foregroundReplyLease?.release();
+      markRunComplete();
+      markDispatchIdle();
+    }
   }
 }
 
-export async function dispatchInboundMessageWithDispatcher(params: {
-  ctx: MsgContext | FinalizedMsgContext;
-  cfg: OpenClawConfig;
+export async function dispatchInboundMessageWithBufferedDispatcher(
+  params: BufferedInboundDispatcherParams,
+): Promise<DispatchInboundResult> {
+  return await dispatchInboundMessageWithBufferedDispatcherCore(params, {
+    messageSending: "legacy",
+  });
+}
+
+export async function dispatchInboundMessageWithRoutedChannelDispatcher(
+  params: BufferedInboundDispatcherParams & {
+    onReplyPayloadSuppressed?: ReplyPayloadSuppressedObserver;
+    suppressOutboundHooks?: true;
+  },
+): Promise<DispatchInboundResult> {
+  const { onReplyPayloadSuppressed, suppressOutboundHooks, ...dispatcherParams } = params;
+  return await dispatchInboundMessageWithBufferedDispatcherCore(dispatcherParams, {
+    messageSending: "channel-delivery",
+    ...(suppressOutboundHooks
+      ? { outboundHooks: "disabled" as const }
+      : { onReplyPayloadSuppressed }),
+  });
+}
+
+type PlainInboundDispatcherParams = Omit<
+  BufferedInboundDispatcherParams,
+  "dispatcherOptions" | "dispatchReplyFromConfig"
+> & {
   dispatcherOptions: ReplyDispatcherOptions;
-  replyOptions?: Omit<GetReplyOptions, "onBlockReply">;
-  replyResolver?: GetReplyFromConfig;
-}): Promise<DispatchInboundResult> {
-  const silentReplyContext = resolveDispatcherSilentReplyContext(params.ctx, params.cfg);
+};
+
+async function dispatchInboundMessageWithPlainDispatcherCore(
+  params: PlainInboundDispatcherParams,
+  messageSending: "legacy" | "projected",
+): Promise<DispatchInboundResult> {
+  const finalized = finalizeInboundContext(params.ctx);
+  const { replyPayloadRunState, replyPayloadBeforeDeliver, beforeDeliver } =
+    prepareInboundReplyHooks(finalized, params.replyOptions, params.dispatcherOptions, {
+      messageSending,
+    });
   const dispatcher = createReplyDispatcher({
     ...params.dispatcherOptions,
-    beforeDeliver:
-      params.dispatcherOptions.beforeDeliver ?? buildMessageSendingBeforeDeliver(params.ctx),
-    silentReplyContext: params.dispatcherOptions.silentReplyContext ?? silentReplyContext,
+    beforeDeliver,
   });
+  markReplyPayloadSendingBeforeDeliverInstalled(dispatcher, replyPayloadBeforeDeliver);
   return await dispatchInboundMessage({
-    ctx: params.ctx,
+    ctx: finalized,
     cfg: params.cfg,
     dispatcher,
+    toolsAllow: params.toolsAllow,
     replyResolver: params.replyResolver,
     replyOptions: params.replyOptions,
+    replyPayloadRunState,
+    onSessionMetadataChanges: params.onSessionMetadataChanges,
   });
+}
+
+/** Creates a plain dispatcher, installs global send hooks, and dispatches the inbound message. */
+export async function dispatchInboundMessageWithDispatcher(
+  params: Omit<PlainInboundDispatcherParams, "onSessionMetadataChanges">,
+): Promise<DispatchInboundResult> {
+  return await dispatchInboundMessageWithPlainDispatcherCore(params, "legacy");
+}
+
+type ProjectedOptions = Omit<ReplyDispatcherOptions, "beforeDeliver" | "beforeDeliverOptions">;
+
+/** Creates a core-owned dispatcher whose modifiers fence projected output capture. */
+export async function dispatchInboundMessageWithProjectedDispatcher(
+  params: Omit<PlainInboundDispatcherParams, "dispatcherOptions"> & {
+    dispatcherOptions: ProjectedOptions;
+  },
+): Promise<DispatchInboundResult> {
+  return await dispatchInboundMessageWithPlainDispatcherCore(params, "projected");
 }

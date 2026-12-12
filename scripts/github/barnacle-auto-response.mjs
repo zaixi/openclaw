@@ -1,26 +1,52 @@
 // Barnacle owns deterministic GitHub triage and auto-response behavior.
 
-export const activePrLimit = 10;
+import { createHash } from "node:crypto";
+import { escapeRegExp } from "../lib/regexp.mjs";
+import {
+  BARNACLE,
+  admissionKey,
+  cheapProtection,
+  freshTarget,
+  humanActivityAt,
+  ownershipProtection,
+  reader,
+  securityProtection,
+  snapshotOf,
+  trustedBarnacle,
+  verifiedComment,
+} from "./barnacle-state.mjs";
+import {
+  NEEDS_PR_CONTEXT_LABEL,
+  PROOF_SUFFICIENT_LABEL,
+  evaluatePullRequestContext,
+  hasAuthoredPullRequestSection,
+  labelsForPullRequestContext,
+} from "./real-behavior-proof-policy.mjs";
+
+const activePrLimit = 20;
+const skillCloseLabel = "r: skill";
 
 const thirdPartyExtensionMessage =
-  "Please publish this as a third-party plugin on [ClawHub](https://clawhub.ai) instead of adding it to the core repo. Docs: https://docs.openclaw.ai/plugin and https://docs.openclaw.ai/tools/clawhub";
+  "Please publish this as a third-party plugin on [ClawHub](https://clawhub.ai) instead of adding it to the core repo. Docs: https://docs.openclaw.ai/plugin and https://docs.openclaw.ai/clawhub";
 
-export const rules = [
+const rules = [
   {
-    label: "r: skill",
-    close: true,
+    label: skillCloseLabel,
     message:
       "Thanks for the contribution! New skills should be published on [ClawHub](https://clawhub.ai) for everyone to use. We’re keeping the core lean on skills, so I’m closing this out.",
   },
   {
     label: "r: support",
-    close: true,
     message:
-      "Please use [our support server](https://discord.gg/clawd) and ask in #help or #users-helping-users to resolve this, or follow the stuck FAQ at https://docs.openclaw.ai/help/faq#im-stuck-whats-the-fastest-way-to-get-unstuck.",
+      "Please use [our support server](https://openclaw.ai/discord?from=github-openclaw-support-reply) and ask in #help or #users-helping-users to resolve this, or follow the stuck FAQ at https://docs.openclaw.ai/help/faq-first-run#i-am-stuck-fastest-way-to-get-unstuck.",
+  },
+  {
+    label: "r: false-positive",
+    message:
+      "Closing this because it looks like a false positive or reclassification-only report rather than an actionable OpenClaw bug. If this is still a real issue, please open a fresh report with concrete reproduction steps and current-version details.",
   },
   {
     label: "r: no-ci-pr",
-    close: true,
     message:
       "Please don't make PRs for test failures on main.\n\n" +
       "The team is aware of those and will handle them directly on the codebase, not only fixing the tests but also investigating what the root cause is. Having to sift through test-fix-PRs (including some that have been out of date for weeks...) on top of that doesn't help. There are already way too many PRs for humans to manage; please don't make the flood worse.\n\n" +
@@ -28,25 +54,27 @@ export const rules = [
   },
   {
     label: "r: too-many-prs",
-    close: true,
     message:
       `Closing this PR because the author has more than ${activePrLimit} active PRs in this repo. ` +
       "Please reduce the active PR queue and reopen or resubmit once it is back under the limit. You can close your own PRs to get back under the limit.",
   },
   {
     label: "r: testflight",
-    close: true,
     commentTriggers: ["testflight"],
     message: "Not available, build from source.",
   },
   {
     label: "r: third-party-extension",
-    close: true,
     message: thirdPartyExtensionMessage,
   },
   {
+    label: "r: bluebubbles",
+    commentTriggers: ["bluebubbles", "blue bubbles"],
+    message:
+      "BlueBubbles is deprecated and no longer ships as a bundled OpenClaw channel. Use iMessage via `imsg` instead: https://docs.openclaw.ai/channels/imessage. If this needs to stay BlueBubbles-backed, publish it as a third-party plugin on ClawHub instead of adding it back to core.",
+  },
+  {
     label: "r: moltbook",
-    close: true,
     lock: true,
     lockReason: "off-topic",
     commentTriggers: ["moltbook"],
@@ -54,9 +82,83 @@ export const rules = [
       "OpenClaw is not affiliated with Moltbook, and issues related to Moltbook should not be submitted here.",
   },
 ];
+// Authentication-only history: never publish this pre-attribution support receipt again.
+const legacySupportRule = {
+  label: "r: support",
+  message:
+    "Please use [our support server](https://discord.gg/clawd) and ask in #help or #users-helping-users to resolve this, or follow the stuck FAQ at https://docs.openclaw.ai/help/faq-first-run#i-am-stuck-fastest-way-to-get-unstuck.",
+};
+const issueInvalidRule = { stateReason: "not_planned" };
+const issueSpamRule = { stateReason: "not_planned", lock: true, lockReason: "spam" };
 
+// A receipt from a previous close cannot authorize a later reopen episode.
+// Immutable event IDs distinguish transitions even within the same second.
+function responseEpisode(snapshot) {
+  const reopens = snapshot.timeline.filter((event) => event.event === "reopened");
+  if (
+    reopens.some(
+      (event) => !Number.isSafeInteger(event.id) || event.id <= 0 || !Date.parse(event.created_at),
+    )
+  ) {
+    return null;
+  }
+  return reopens.length ? `reopen-${reopens.at(-1).id}` : "initial";
+}
+
+function responseClosureBody(snapshot, rule) {
+  const { pr: item } = snapshot;
+  const episode = responseEpisode(snapshot);
+  if (!episode) {
+    throw new Error("Unknown Barnacle response episode; closure withheld");
+  }
+  const kind = item.head ? "pull-request" : "issue";
+  return `${rule.message ?? "Closing as not planned."}\n\n<!-- barnacle-response:v1 item=${item.number} kind=${kind} head=${item.head?.sha ?? "none"} episode=${episode} rule=${createHash("sha256").update(JSON.stringify(rule)).digest("hex")} -->\n`;
+}
+
+function verifiedResponseReceipt(snapshot, commentId, body, appId, existing = false) {
+  return (
+    verifiedComment(
+      snapshot.comments.find((comment) => comment.id === commentId),
+      body,
+      appId,
+      existing,
+    ) && !snapshot.edits.some((edit) => edit.commentId === commentId)
+  );
+}
+
+/** Only the response owner can authenticate its deterministic closure rules. */
+export function hasVerifiedResponseClosure(snapshot, event) {
+  const { pr, comments } = snapshot;
+  if (
+    pr.head ||
+    pr.state !== "closed" ||
+    pr.state_reason !== "not_planned" ||
+    pr.closed_by?.id !== event.actor?.id ||
+    !BARNACLE.has(event.actor?.id) ||
+    snapshot.activityProtection ||
+    snapshot.historyProtection ||
+    snapshot.unstable ||
+    !responseEpisode(snapshot)
+  ) {
+    return false;
+  }
+  return comments.some((comment) =>
+    [...rules, legacySupportRule, issueInvalidRule, issueSpamRule].some(
+      (rule) =>
+        verifiedResponseReceipt(
+          snapshot,
+          comment.id,
+          responseClosureBody(snapshot, rule),
+          BARNACLE.get(event.actor.id),
+          true,
+        ) && Date.parse(comment.created_at) <= Date.parse(event.created_at),
+    ),
+  );
+}
+
+/** @type {Record<string, { color: string; description: string }>} */
 export const managedLabelSpecs = {
-  "r: skill": {
+  [skillCloseLabel]: {
     color: "5319E7",
     description: "Auto-close: skills should be published on ClawHub, not added to core.",
   },
@@ -64,13 +166,17 @@ export const managedLabelSpecs = {
     color: "0E8A16",
     description: "Auto-close: support requests belong in Discord or support docs.",
   },
+  "r: false-positive": {
+    color: "D93F0B",
+    description: "Auto-close: false positive or reclassification-only report.",
+  },
   "r: no-ci-pr": {
     color: "D93F0B",
     description: "Auto-close: PR only chasing known main CI/test failures.",
   },
   "r: too-many-prs": {
     color: "D93F0B",
-    description: "Auto-close: author has more than ten active PRs.",
+    description: "Auto-close: author has more than twenty active PRs.",
   },
   "r: too-many-prs-override": {
     color: "C2E0C6",
@@ -83,6 +189,10 @@ export const managedLabelSpecs = {
   "r: third-party-extension": {
     color: "5319E7",
     description: "Auto-close: third-party plugins/capabilities belong on ClawHub.",
+  },
+  "r: bluebubbles": {
+    color: "D93F0B",
+    description: "Auto-close: BlueBubbles is deprecated; use iMessage via imsg or ClawHub.",
   },
   "r: moltbook": {
     color: "B60205",
@@ -124,6 +234,10 @@ export const managedLabelSpecs = {
     color: "C5DEF5",
     description: "Candidate: PR template appears mostly untouched.",
   },
+  [NEEDS_PR_CONTEXT_LABEL]: {
+    color: "C5DEF5",
+    description: "Candidate: external PR body lacks required problem context or evidence.",
+  },
   "triage: dirty-candidate": {
     color: "C5DEF5",
     description: "Candidate: broad unrelated surfaces; may need splitting or cleanup.",
@@ -144,12 +258,13 @@ export const candidateLabels = {
   docsDiscoverability: "triage: docs-discoverability",
   testOnlyNoBug: "triage: test-only-no-bug",
   refactorOnly: "triage: refactor-only",
+  needsPrContext: NEEDS_PR_CONTEXT_LABEL,
   dirtyCandidate: "triage: dirty-candidate",
   riskyInfra: "triage: risky-infra",
   externalPluginCandidate: "triage: external-plugin-candidate",
 };
 
-export const bugSubtypeLabelSpecs = {
+const bugSubtypeLabelSpecs = {
   regression: {
     color: "D93F0B",
     description: "Behavior that previously worked and now fails",
@@ -173,7 +288,7 @@ const bugSubtypeLabels = Object.keys(bugSubtypeLabelSpecs);
 
 const maintainerTeam = "maintainer";
 const pingWarningMessage =
-  "Please don’t spam-ping multiple maintainers at once. Be patient, or join our community Discord for help: https://discord.gg/clawd";
+  "Please don’t spam-ping multiple maintainers at once. Be patient, or join our community Discord for help: https://openclaw.ai/discord?from=github-openclaw-maintainer-warning";
 const mentionRegex = /@([A-Za-z0-9-]+)/g;
 const triggerLabel = "trigger-response";
 const activePrLimitLabel = "r: too-many-prs";
@@ -183,71 +298,48 @@ const spamLabel = "r: spam";
 const dirtyLabel = "dirty";
 const badBarnacleLabel = "bad-barnacle";
 const maintainerAuthorLabel = "maintainer";
+const privilegedAuthorAssociations = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
+const privilegedRepositoryRoles = new Set(["admin", "maintain", "write"]);
 const candidateLabelValues = Object.values(candidateLabels);
+const structuralContextLabelValues = [NEEDS_PR_CONTEXT_LABEL, skillCloseLabel];
 const noisyPrMessage =
   "Closing this PR because it looks dirty (too many unrelated or unexpected changes). This usually happens when a branch picks up unrelated commits or a merge went sideways. Please recreate the PR from a clean branch.";
 
-const candidateActionRules = [
-  {
-    label: candidateLabels.dirtyCandidate,
-    close: true,
-    message: noisyPrMessage,
-  },
-  {
-    label: candidateLabels.externalPluginCandidate,
-    close: true,
-    message: thirdPartyExtensionMessage,
-  },
-  {
-    label: candidateLabels.riskyInfra,
-    close: true,
-    message:
-      "Closing this PR because it changes infra/CI/release/ops plumbing without maintainer context and validation. That surface is high-blast-radius; open an issue/RFC or get owner approval before sending a patch.",
-  },
-  {
-    label: candidateLabels.docsDiscoverability,
-    close: true,
-    message:
-      "Closing this PR because docs discoverability and community-plugin listing changes should go through ClawHub or a maintainer-owned docs plan, not drive-by core churn.",
-  },
-  {
-    label: candidateLabels.lowSignalDocs,
-    close: true,
-    message:
-      "Closing this PR because the docs-only change is too low-signal for the core repo. Please reopen or resubmit with a concrete OpenClaw docs gap and linked context.",
-  },
-  {
-    label: candidateLabels.testOnlyNoBug,
-    close: true,
-    message:
-      "Closing this PR because it only changes tests without a linked bug, owner request, or behavior change. Test-only PRs need a concrete regression or maintainer-requested gap.",
-  },
-  {
-    label: candidateLabels.refactorOnly,
-    close: true,
-    message:
-      "Closing this PR because it is refactor/cleanup-only without maintainer context. We avoid churn in core unless it unlocks a concrete fix, architecture change, or owned cleanup.",
-  },
-  {
-    label: candidateLabels.blankTemplate,
-    close: true,
-    message:
-      "Closing this PR because the template is mostly blank and does not describe a concrete OpenClaw problem, fix, or test plan. Please reopen or resubmit with the missing context filled in.",
-  },
-];
+const candidateActionRules = Object.entries({
+  [candidateLabels.needsPrContext]:
+    "Closing this PR because its body lacks a clear problem statement or evidence. Please reopen or resubmit with the user, product, or operational problem and the most useful validation evidence, such as a focused test, CI result, screenshot, recording, terminal output, log, or artifact.",
+  [candidateLabels.dirtyCandidate]: noisyPrMessage,
+  [candidateLabels.externalPluginCandidate]: thirdPartyExtensionMessage,
+  [candidateLabels.riskyInfra]:
+    "Closing this PR because it changes infra/CI/release/ops plumbing without maintainer context and validation. These changes can affect many development and release workflows; open an issue/RFC or get owner approval before sending a patch.",
+  [candidateLabels.docsDiscoverability]:
+    "Closing this PR because docs discoverability and community-plugin listing changes should go through ClawHub or a maintainer-owned docs plan, not drive-by core churn.",
+  [candidateLabels.lowSignalDocs]:
+    "Closing this PR because the docs-only change is too low-signal for the core repo. Please reopen or resubmit with a concrete OpenClaw docs gap and linked context.",
+  [candidateLabels.testOnlyNoBug]:
+    "Closing this PR because it only changes tests without a linked bug, owner request, or behavior change. Test-only PRs need a concrete regression or maintainer-requested gap.",
+  [candidateLabels.refactorOnly]:
+    "Closing this PR because it is refactor/cleanup-only without maintainer context. We avoid churn in core unless it unlocks a concrete fix, architecture change, or owned cleanup.",
+  [candidateLabels.blankTemplate]:
+    "Closing this PR because the template is mostly blank and does not describe a concrete OpenClaw problem, fix, or test plan. Please reopen or resubmit with the missing context filled in.",
+}).map(([label, message]) => ({ label, message }));
 
 const normalizeLogin = (login) => login.toLowerCase();
+const automationPrHeadPrefixes = ["clawsweeper/", "clownfish/"];
 
-export function isClownfishPullRequest(pullRequest) {
+function isAutomationPullRequest(pullRequest) {
   const headRefName = pullRequest.headRefName ?? pullRequest.head?.ref ?? "";
-  return typeof headRefName === "string" && headRefName.startsWith("clownfish/");
+  return (
+    typeof headRefName === "string" &&
+    automationPrHeadPrefixes.some((prefix) => headRefName.startsWith(prefix))
+  );
 }
 
-export function extractIssueFormValue(body, field) {
+function extractIssueFormValue(body, field) {
   if (!body) {
     return "";
   }
-  const escapedField = field.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const escapedField = escapeRegExp(field);
   const regex = new RegExp(
     `(?:^|\\n)###\\s+${escapedField}\\s*\\n([\\s\\S]*?)(?=\\n###\\s+|$)`,
     "i",
@@ -265,21 +357,21 @@ export function extractIssueFormValue(body, field) {
   return "";
 }
 
-export function hasLinkedReference(text) {
+function hasLinkedReference(text) {
   return /(?:#\d+|github\.com\/openclaw\/openclaw\/(?:issues|pull)\/\d+)/i.test(text);
 }
 
-export function hasFilledTemplateLine(body, field) {
-  const escapedField = field.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+function hasFilledTemplateLine(body, field) {
+  const escapedField = escapeRegExp(field);
   const regex = new RegExp(`^\\s*-\\s*${escapedField}:\\s*\\S`, "im");
   return regex.test(body);
 }
 
-export function hasMostlyBlankTemplate(body) {
+function hasMostlyBlankTemplate(body) {
   if (!body) {
     return true;
   }
-  const emptyFields = [
+  const legacyEmptyFields = [
     "Problem",
     "Why it matters",
     "What changed",
@@ -287,17 +379,26 @@ export function hasMostlyBlankTemplate(body) {
     "Root cause",
     "Target test or file",
   ].filter((field) => {
-    const escapedField = field.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const escapedField = escapeRegExp(field);
     const regex = new RegExp(`^\\s*-\\s*${escapedField}(?: \\([^)]*\\))?:\\s*$`, "im");
     return regex.test(body);
   }).length;
-  const hasTemplateIntro = body.includes("Describe the problem and fix in 2–5 bullets");
+  const hasLegacyTemplateIntro = body.includes("Describe the problem and fix in 2–5 bullets");
   const emptyClosingRef = /^\s*-\s*(?:Closes|Related)\s+#\s*$/im.test(body);
-  return hasTemplateIntro && emptyFields >= 3 && emptyClosingRef;
+  const hasNewTemplateIntro = body.includes(
+    "Describe the concrete user, product, or operational problem.",
+  );
+  return (
+    (hasLegacyTemplateIntro && legacyEmptyFields >= 3 && emptyClosingRef) ||
+    (hasNewTemplateIntro &&
+      !hasAuthoredPullRequestSection("What Problem This Solves", body) &&
+      !hasAuthoredPullRequestSection("Evidence", body))
+  );
 }
 
 function stripPullRequestTemplateBoilerplate(text) {
   return text
+    .replace(/<!--[\s\S]*?-->/g, "")
     .replace(/^#{2,3}\s+.*$/gm, "")
     .replace(/^-\s*\[[ xX]\]\s+.*$/gm, "")
     .replace(/^-\s*(?:Closes|Related)\s+#\s*$/gim, "")
@@ -316,8 +417,11 @@ function stripPullRequestTemplateBoilerplate(text) {
     );
 }
 
-export function hasConcreteBehaviorContext(body, text) {
+function hasConcreteBehaviorContext(body, text) {
   if (hasLinkedReference(text)) {
+    return true;
+  }
+  if (hasAuthoredPullRequestSection("What Problem This Solves", body)) {
     return true;
   }
   if (
@@ -333,7 +437,7 @@ export function hasConcreteBehaviorContext(body, text) {
   );
 }
 
-export function hasClearDesignContext(body, text) {
+function hasClearDesignContext(body, text) {
   if (hasConcreteBehaviorContext(body, text)) {
     return true;
   }
@@ -343,7 +447,7 @@ export function hasClearDesignContext(body, text) {
   );
 }
 
-export function isMarkdownOrDocsFile(filename) {
+function isMarkdownOrDocsFile(filename) {
   return (
     filename.startsWith("docs/") ||
     /\.mdx?$/i.test(filename) ||
@@ -351,7 +455,7 @@ export function isMarkdownOrDocsFile(filename) {
   );
 }
 
-export function isTestLikeFile(filename) {
+function isTestLikeFile(filename) {
   return (
     /(^|\/)(__tests__|fixtures?|snapshots?)(\/|$)/i.test(filename) ||
     /(^|\/)test\/helpers\//i.test(filename) ||
@@ -361,7 +465,7 @@ export function isTestLikeFile(filename) {
   );
 }
 
-export function isInfraLikeFile(filename) {
+function isInfraLikeFile(filename) {
   return (
     /^\.github\/(?:workflows|actions)\//.test(filename) ||
     filename.startsWith("scripts/") ||
@@ -374,31 +478,43 @@ export function isInfraLikeFile(filename) {
   );
 }
 
-export function surfacesForFile(filename) {
-  const surfaces = new Set();
-  if (/\.generated\/|generated|\.snap$/i.test(filename)) {
-    surfaces.add("generated");
-  }
-  if (filename.startsWith("ui/")) {
-    surfaces.add("ui");
-  } else if (filename.startsWith("src/gateway/")) {
-    surfaces.add("src/gateway");
-  } else if (filename.startsWith("src/plugins/")) {
-    surfaces.add("src/plugins");
-  } else if (filename.startsWith("extensions/")) {
-    surfaces.add("extensions");
-  } else if (filename.startsWith("apps/")) {
-    surfaces.add("apps");
-  } else if (filename.startsWith(".github/")) {
-    surfaces.add(".github");
-  } else if (filename.startsWith("docs/") || /\.mdx?$/i.test(filename)) {
-    surfaces.add("docs");
-  } else if (filename.startsWith("scripts/")) {
-    surfaces.add("scripts");
-  } else {
-    surfaces.add("other");
-  }
-  return [...surfaces];
+function isStandaloneSkillSubmission(files) {
+  // Auto-close only whole submissions; rename sources stop core files from
+  // acquiring the destructive skill label by moving under a new skill root.
+  const addedSkillRoots = files
+    .filter(
+      (file) => file.status === "added" && /^skills\/(?:[^/]+\/)+SKILL\.md$/i.test(file.filename),
+    )
+    .map((file) => file.filename.slice(0, -"SKILL.md".length).toLowerCase());
+  const isInAddedSkillRoot = (filename) => {
+    const normalizedFilename = filename.toLowerCase();
+    return addedSkillRoots.some((root) => normalizedFilename.startsWith(root));
+  };
+
+  return (
+    addedSkillRoots.length > 0 &&
+    files.every(
+      (file) =>
+        isInAddedSkillRoot(file.filename) &&
+        (file.status !== "renamed" ||
+          (typeof file.previous_filename === "string" &&
+            isInAddedSkillRoot(file.previous_filename))),
+    )
+  );
+}
+
+function surfacesForFile(filename) {
+  const prefix = ["ui", "src/gateway", "src/plugins", "extensions", "apps", ".github"].find(
+    (surface) => filename.startsWith(`${surface}/`),
+  );
+  const surface =
+    prefix ??
+    (filename.startsWith("docs/") || /\.mdx?$/i.test(filename)
+      ? "docs"
+      : filename.startsWith("scripts/")
+        ? "scripts"
+        : "other");
+  return /\.generated\/|generated|\.snap$/i.test(filename) ? ["generated", surface] : [surface];
 }
 
 export function classifyPullRequestCandidateLabels(pullRequest, files) {
@@ -409,6 +525,7 @@ export function classifyPullRequestCandidateLabels(pullRequest, files) {
   const filenames = files.map((file) => file.filename);
   const body = pullRequest.body ?? "";
   const text = `${pullRequest.title ?? ""}\n${body}`;
+  const contentText = stripPullRequestTemplateBoilerplate(text);
   const lowerText = text.toLowerCase();
   const linkedReference = hasLinkedReference(text);
   const blankTemplate = hasMostlyBlankTemplate(body);
@@ -422,15 +539,21 @@ export function classifyPullRequestCandidateLabels(pullRequest, files) {
     labelsToAdd.push(candidateLabels.blankTemplate);
   }
 
+  labelsToAdd.push(
+    ...labelsForPullRequestContext(
+      evaluatePullRequestContext({
+        pullRequest,
+      }),
+    ),
+  );
+
   const docsOnly = filenames.every(isMarkdownOrDocsFile);
   const docsSignal =
     /\b(add|adds|update|updates|fix|fixes|improve|cleanup|clean up|typo|readme|docs?|documentation|translation|translate)\b/i.test(
       text,
     );
   const discoverabilityDocs = filenames.some((filename) =>
-    /^(README(?:\.[^.]+)?\.md|docs\/plugins\/community\.md|docs\/start\/showcase\.md)$/i.test(
-      filename,
-    ),
+    /^(README(?:\.[^.]+)?\.md|docs\/plugins\/community\.md)$/i.test(filename),
   );
   if (docsOnly && !linkedReference && (blankTemplate || docsSignal)) {
     labelsToAdd.push(candidateLabels.lowSignalDocs);
@@ -459,7 +582,7 @@ export function classifyPullRequestCandidateLabels(pullRequest, files) {
   if (
     !linkedReference &&
     !concreteBehaviorContext &&
-    /\b(refactor|cleanup|clean up|rename|formatting|style-only|style only)\b/i.test(text)
+    /\b(refactor|cleanup|clean up|rename|formatting|style-only|style only)\b/i.test(contentText)
   ) {
     labelsToAdd.push(candidateLabels.refactorOnly);
   }
@@ -478,6 +601,10 @@ export function classifyPullRequestCandidateLabels(pullRequest, files) {
       /\b(third[- ]party|external plugin|community plugin|clawhub)\b/i.test(lowerText))
   ) {
     labelsToAdd.push(candidateLabels.externalPluginCandidate);
+  }
+
+  if (isStandaloneSkillSubmission(files)) {
+    labelsToAdd.push(skillCloseLabel);
   }
 
   const surfaces = new Set(filenames.flatMap(surfacesForFile));
@@ -603,23 +730,16 @@ function createMaintainerChecker(github, context) {
   };
 }
 
-async function isPrivilegedPullRequestAuthor(github, context, pullRequest, labelSet, isMaintainer) {
-  const authorLogin = pullRequest.user?.login ?? "";
-  if (labelSet.has(maintainerAuthorLabel) || pullRequest.author_association === "OWNER") {
-    return true;
-  }
-  if (authorLogin && (await isMaintainer(authorLogin))) {
-    return true;
-  }
-
+async function hasPrivilegedRepositoryRole(github, context, login) {
   try {
     const permission = await github.rest.repos.getCollaboratorPermissionLevel({
       owner: context.repo.owner,
       repo: context.repo.repo,
-      username: authorLogin,
+      username: login,
     });
     const roleName = (permission?.data?.role_name ?? "").toLowerCase();
-    return roleName === "admin" || roleName === "maintain";
+    const permissionName = (permission?.data?.permission ?? "").toLowerCase();
+    return privilegedRepositoryRoles.has(roleName) || privilegedRepositoryRoles.has(permissionName);
   } catch (error) {
     if (error?.status !== 404) {
       throw error;
@@ -627,6 +747,22 @@ async function isPrivilegedPullRequestAuthor(github, context, pullRequest, label
   }
 
   return false;
+}
+
+async function isPrivilegedActor(github, context, login, isMaintainer) {
+  if (!login) {
+    return false;
+  }
+  return (await isMaintainer(login)) || (await hasPrivilegedRepositoryRole(github, context, login));
+}
+
+async function isPrivilegedTargetAuthor(github, context, target, labelSet, isMaintainer) {
+  const authorLogin = target.user?.login ?? "";
+  const authorAssociation = String(target.author_association ?? "").toUpperCase();
+  if (labelSet.has(maintainerAuthorLabel) || privilegedAuthorAssociations.has(authorAssociation)) {
+    return true;
+  }
+  return isPrivilegedActor(github, context, authorLogin, isMaintainer);
 }
 
 async function countMaintainerMentions(body, authorLogin, isMaintainer, owner) {
@@ -661,15 +797,6 @@ async function countMaintainerMentions(body, authorLogin, isMaintainer, owner) {
   return count;
 }
 
-async function listPullRequestFiles(github, context, pullRequest) {
-  return github.paginate(github.rest.pulls.listFiles, {
-    owner: context.repo.owner,
-    repo: context.repo.repo,
-    pull_number: pullRequest.number,
-    per_page: 100,
-  });
-}
-
 async function addMissingLabels(github, context, core, issueNumber, labels, labelSet) {
   const missingLabels = labels.filter((label) => !labelSet.has(label));
   if (missingLabels.length === 0) {
@@ -687,22 +814,62 @@ async function addMissingLabels(github, context, core, issueNumber, labels, labe
   core.info(`Added candidate labels to #${issueNumber}: ${missingLabels.join(", ")}`);
 }
 
+function isClawSweeperOwnedLabel(label) {
+  return label === "clawsweeper" || label.startsWith("clawsweeper:");
+}
+
 async function applyPullRequestCandidateLabels(github, context, core, pullRequest, labelSet) {
-  const files = await listPullRequestFiles(github, context, pullRequest);
+  const files = await github.paginate(github.rest.pulls.listFiles, {
+    owner: context.repo.owner,
+    repo: context.repo.repo,
+    pull_number: pullRequest.number,
+    per_page: 100,
+  });
+  const candidateLabelsToApply = classifyPullRequestCandidateLabels(
+    {
+      ...pullRequest,
+      labels: [...labelSet].map((name) => ({ name })),
+    },
+    files,
+  );
+  const preserveSkillCloseLabel =
+    context.payload.action === "labeled" &&
+    context.payload.label?.name === skillCloseLabel &&
+    !isAutomationActor(context);
+  const staleContextLabels = structuralContextLabelValues.filter(
+    (label) =>
+      (!preserveSkillCloseLabel || label !== skillCloseLabel) &&
+      labelSet.has(label) &&
+      !candidateLabelsToApply.includes(label),
+  );
+  await removeLabels(github, context, pullRequest.number, staleContextLabels, labelSet);
   await addMissingLabels(
     github,
     context,
     core,
     pullRequest.number,
-    classifyPullRequestCandidateLabels(pullRequest, files),
+    candidateLabelsToApply,
     labelSet,
   );
 }
 
+function isAutomationUser(user, fallbackLogin = "") {
+  const login = user?.login ?? fallbackLogin;
+  return user?.type === "Bot" || /\[bot\]$/i.test(login) || login.startsWith("app/");
+}
+
 function isAutomationActor(context) {
-  const sender = context.payload.sender;
-  const login = sender?.login ?? context.actor ?? "";
-  return sender?.type === "Bot" || /\[bot\]$/i.test(login);
+  return isAutomationUser(context.payload.sender, context.actor ?? "");
+}
+
+function isClawSweeperProofSufficientLabelEvent(context) {
+  const senderLogin = context.payload.sender?.login ?? context.actor ?? "";
+  return (
+    context.payload.action === "labeled" &&
+    context.payload.label?.name === PROOF_SUFFICIENT_LABEL &&
+    isAutomationUser(context.payload.sender, senderLogin) &&
+    /clawsweeper/i.test(senderLogin)
+  );
 }
 
 function candidateActionRuleForLabelSet(labelSet, preferredLabel = "") {
@@ -741,28 +908,111 @@ async function applyPullRequestCandidateAction({
     return false;
   }
 
-  await github.rest.issues.createComment({
+  await applyResponseRule(github, context, pullRequest.number, rule);
+  return true;
+}
+
+async function applyResponseRule(github, context, issueNumber, rule) {
+  const target = {
     owner: context.repo.owner,
     repo: context.repo.repo,
-    issue_number: pullRequest.number,
-    body: rule.message,
-  });
-
-  if (rule.close) {
-    await github.rest.issues.update({
-      owner: context.repo.owner,
-      repo: context.repo.repo,
-      issue_number: pullRequest.number,
-      state: "closed",
-    });
+    issue_number: issueNumber,
+  };
+  const io = reader(github, github, context, 4500);
+  const live = await freshTarget(github, context, issueNumber);
+  const kind = live.head ? "pull-request" : "issue";
+  const observe = () => snapshotOf(github, github, io, issueNumber, kind, false);
+  const before = await observe();
+  const protection = (snapshot) =>
+    cheapProtection(snapshot.pr) ||
+    snapshot.ownershipProtection ||
+    snapshot.activityProtection ||
+    snapshot.historyProtection ||
+    snapshot.unstable ||
+    securityProtection(snapshot.comments, snapshot.pr);
+  if (protection(before)) {
+    return;
   }
-
-  return true;
+  const body = responseClosureBody(before, rule);
+  const existing = before.comments.findLast((comment) =>
+    verifiedResponseReceipt(before, comment.id, body, context.barnacleAppId, true),
+  );
+  const { data: posted } = existing
+    ? { data: existing }
+    : await github.rest.issues.createComment({ ...target, body });
+  const { data: stored } = await github.rest.issues.getComment({
+    ...context.repo,
+    comment_id: posted.id,
+  });
+  if (!verifiedComment(stored, body, context.barnacleAppId, Boolean(existing))) {
+    throw new Error("Barnacle response readback mismatch; closure withheld");
+  }
+  const final = await observe();
+  if (
+    protection(final) ||
+    responseEpisode(final) !== responseEpisode(before) ||
+    !verifiedResponseReceipt(final, stored.id, body, context.barnacleAppId, Boolean(existing)) ||
+    admissionKey(before.pr) !== admissionKey(final.pr) ||
+    humanActivityAt(before) !== humanActivityAt(final)
+  ) {
+    throw new Error("Barnacle target changed after notice; closure withheld");
+  }
+  await github.rest.issues.update({
+    ...target,
+    state: "closed",
+    state_reason: rule.stateReason ?? "not_planned",
+  });
+  const terminal = await freshTarget(github, context, issueNumber);
+  const actor = [...BARNACLE].find(([, app]) => app === context.barnacleAppId)?.[0];
+  if (
+    terminal.state !== "closed" ||
+    terminal.merged ||
+    terminal.closed_by?.id !== actor ||
+    terminal.head?.sha !== live.head?.sha ||
+    (!live.head && terminal.state_reason !== (rule.stateReason ?? "not_planned"))
+  ) {
+    throw new Error("Barnacle closure terminal verification failed");
+  }
+  if (rule.lock) {
+    const afterClose = await observe();
+    const lockTarget = await freshTarget(github, context, issueNumber);
+    if (
+      afterClose.pr.state !== "closed" ||
+      afterClose.pr.locked ||
+      responseEpisode(afterClose) !== responseEpisode(before) ||
+      !verifiedResponseReceipt(
+        afterClose,
+        stored.id,
+        body,
+        context.barnacleAppId,
+        Boolean(existing),
+      ) ||
+      admissionKey({ ...afterClose.pr, state: "open" }) !== admissionKey(before.pr) ||
+      humanActivityAt(afterClose) !== humanActivityAt(before) ||
+      afterClose.ownershipProtection ||
+      afterClose.activityProtection ||
+      afterClose.historyProtection ||
+      afterClose.unstable ||
+      securityProtection(afterClose.comments, afterClose.pr) ||
+      lockTarget.closed_by?.id !== actor ||
+      admissionKey(lockTarget) !== admissionKey(afterClose.pr)
+    ) {
+      throw new Error("Barnacle target changed before lock");
+    }
+    await github.rest.issues.lock({ ...target, lock_reason: rule.lockReason });
+    const locked = await freshTarget(github, context, issueNumber);
+    if (!locked.locked || locked.state !== "closed") {
+      throw new Error("Barnacle lock readback mismatch");
+    }
+  }
 }
 
 async function removeLabels(github, context, issueNumber, labels, labelSet) {
   for (const label of labels) {
     if (!labelSet.has(label)) {
+      continue;
+    }
+    if (isClawSweeperOwnedLabel(label)) {
       continue;
     }
     try {
@@ -772,16 +1022,129 @@ async function removeLabels(github, context, issueNumber, labels, labelSet) {
         issue_number: issueNumber,
         name: label,
       });
-      labelSet.delete(label);
     } catch (error) {
       if (error?.status !== 404) {
         throw error;
       }
     }
+    labelSet.delete(label);
   }
 }
 
-export async function runBarnacleAutoResponse({ github, context, core = console }) {
+export async function runBarnacleAutoResponse({ github, context, core = console, expectedAppId }) {
+  const target = context.payload.issue ?? context.payload.pull_request;
+  if (!target) {
+    return;
+  }
+  if (![...BARNACLE.values()].includes(expectedAppId)) {
+    throw new Error("A selected Barnacle app identity is required");
+  }
+  const io = reader(github, github, context, 4500);
+  let expectedTarget;
+  const admit = async () => {
+    const live = await freshTarget(github, context, target.number);
+    const reason = cheapProtection(live) || (await ownershipProtection(io, live));
+    if (reason) {
+      throw Object.assign(new Error(reason), { code: "BARNACLE_PROTECTED" });
+    }
+    if (expectedTarget && admissionKey(live) !== admissionKey(expectedTarget)) {
+      throw new Error("Barnacle target changed during response admission");
+    }
+    return live;
+  };
+  try {
+    const live = await admit();
+    expectedTarget = structuredClone(live);
+    const guarded = { ...github, rest: { ...github.rest, issues: { ...github.rest.issues } } };
+    for (const method of [
+      "addLabels",
+      "removeLabel",
+      "createComment",
+      "createLabel",
+      "updateLabel",
+      "update",
+    ]) {
+      guarded.rest.issues[method] = async (params) => {
+        if (method !== "createComment") {
+          await admit();
+          const response = await github.rest.issues[method](params);
+          if (method === "addLabels") {
+            const labels = new Set(expectedTarget.labels.map((label) => label.name ?? label));
+            for (const name of params.labels) {
+              labels.add(name);
+            }
+            expectedTarget.labels = [...labels].map((name) => ({ name }));
+          }
+          if (method === "removeLabel") {
+            expectedTarget.labels = expectedTarget.labels.filter(
+              (label) => (label.name ?? label) !== params.name,
+            );
+          }
+          return response;
+        }
+        const body = params.body.includes("<!-- barnacle-")
+          ? params.body
+          : `${params.body}\n\n<!-- barnacle-reply:v1 item=${target.number} event=${context.payload.comment?.id ?? context.payload.action} key=${createHash(
+              "sha256",
+            )
+              .update(JSON.stringify([live.head?.sha, live.body, params.body]))
+              .digest("hex")} -->\n`;
+        const previous = (
+          await io.pages(github.rest.issues.listComments, { issue_number: target.number })
+        ).findLast(
+          (comment) =>
+            trustedBarnacle(comment) &&
+            comment.body === body &&
+            comment.created_at === comment.updated_at,
+        );
+        // Pagination may outlive a new hold or changed target. Re-admit at
+        // publication, including receipt reuse, before this wrapper returns.
+        await admit();
+        const response = previous
+          ? { data: previous }
+          : await github.rest.issues.createComment({ ...params, body });
+        const { data: stored } = await io.call(github.rest.issues.getComment, {
+          comment_id: response.data.id,
+        });
+        if (!verifiedComment(stored, body, expectedAppId, Boolean(previous))) {
+          throw new Error("Barnacle comment readback mismatch");
+        }
+        return { data: stored };
+      };
+    }
+    const payload = {
+      ...context.payload,
+      [context.payload.issue ? "issue" : "pull_request"]: live,
+    };
+    // Label-trigger admission uses the live label set. Replayed/removed labels
+    // cannot turn an old event into a new product decision.
+    if (
+      payload.action === "labeled" &&
+      !live.labels.some((label) => (label.name ?? label) === payload.label?.name)
+    ) {
+      return;
+    }
+    await runAdmittedAutoResponse({
+      github: guarded,
+      context: Object.assign(Object.create(context), { payload, barnacleAppId: expectedAppId }),
+      core,
+    });
+  } catch (error) {
+    if (error.code !== "BARNACLE_PROTECTED") {
+      throw error;
+    }
+    core.info(`Skipping Barnacle #${target.number}: ${error.message}`);
+  }
+}
+
+/**
+ * @param {{
+ *   github: Record<string, unknown>;
+ *   context: Record<string, unknown>;
+ *   core?: Pick<Console, "info">;
+ * }} params
+ */
+async function runAdmittedAutoResponse({ github, context, core = console }) {
   const target = context.payload.issue ?? context.payload.pull_request;
   if (!target) {
     return;
@@ -801,6 +1164,15 @@ export async function runBarnacleAutoResponse({ github, context, core = console 
   if (comment) {
     const authorLogin = comment.user?.login ?? "";
     if (comment.user?.type === "Bot" || authorLogin.endsWith("[bot]")) {
+      return;
+    }
+    if (
+      (await isPrivilegedActor(github, context, authorLogin, isMaintainer)) ||
+      (await isPrivilegedTargetAuthor(github, context, target, labelSet, isMaintainer))
+    ) {
+      core.info(
+        `Skipping Barnacle comment checks for #${target.number} because a maintainer is involved.`,
+      );
       return;
     }
 
@@ -832,6 +1204,13 @@ export async function runBarnacleAutoResponse({ github, context, core = console 
         body: responses.join("\n\n"),
       });
     }
+    return;
+  }
+
+  if (await isPrivilegedTargetAuthor(github, context, target, labelSet, isMaintainer)) {
+    core.info(
+      `Skipping Barnacle auto-response checks for #${target.number} because it is maintainer-authored.`,
+    );
     return;
   }
 
@@ -877,9 +1256,12 @@ export async function runBarnacleAutoResponse({ github, context, core = console 
   }
 
   const isLabelEvent = context.payload.action === "labeled";
+  const eventLabel = context.payload.label?.name ?? "";
   const isPrCandidateEvent =
     pullRequest &&
-    ["opened", "edited", "synchronize", "reopened", "labeled"].includes(context.payload.action);
+    ["opened", "edited", "synchronize", "reopened", "labeled", "unlabeled"].includes(
+      context.payload.action,
+    );
   if (!hasTriggerLabel && !isLabelEvent && !isPrCandidateEvent) {
     return;
   }
@@ -888,35 +1270,21 @@ export async function runBarnacleAutoResponse({ github, context, core = console 
     const title = issue.title ?? "";
     const body = issue.body ?? "";
     const haystack = `${title}\n${body}`.toLowerCase();
-    const hasMoltbookLabel = labelSet.has("r: moltbook");
-    const hasTestflightLabel = labelSet.has("r: testflight");
-    const hasSecurityLabel = labelSet.has("security");
-    if (title.toLowerCase().includes("security") && !hasSecurityLabel) {
+    for (const [label, matches] of [
+      ["security", title.toLowerCase().includes("security")],
+      ["r: testflight", title.toLowerCase().includes("testflight")],
+      ["r: moltbook", haystack.includes("moltbook")],
+    ]) {
+      if (!matches || labelSet.has(label)) {
+        continue;
+      }
       await github.rest.issues.addLabels({
         owner: context.repo.owner,
         repo: context.repo.repo,
         issue_number: issue.number,
-        labels: ["security"],
+        labels: [label],
       });
-      labelSet.add("security");
-    }
-    if (title.toLowerCase().includes("testflight") && !hasTestflightLabel) {
-      await github.rest.issues.addLabels({
-        owner: context.repo.owner,
-        repo: context.repo.repo,
-        issue_number: issue.number,
-        labels: ["r: testflight"],
-      });
-      labelSet.add("r: testflight");
-    }
-    if (haystack.includes("moltbook") && !hasMoltbookLabel) {
-      await github.rest.issues.addLabels({
-        owner: context.repo.owner,
-        repo: context.repo.repo,
-        issue_number: issue.number,
-        labels: ["r: moltbook"],
-      });
-      labelSet.add("r: moltbook");
+      labelSet.add(label);
     }
   }
 
@@ -930,60 +1298,42 @@ export async function runBarnacleAutoResponse({ github, context, core = console 
       return;
     }
 
-    const isMaintainerAuthoredPullRequest = await isPrivilegedPullRequestAuthor(
-      github,
-      context,
-      pullRequest,
-      labelSet,
-      isMaintainer,
-    );
-    if (isMaintainerAuthoredPullRequest) {
-      await removeLabels(github, context, pullRequest.number, candidateLabelValues, labelSet);
-      await removeLabels(github, context, pullRequest.number, [activePrLimitLabel], labelSet);
+    if (isClawSweeperProofSufficientLabelEvent(context)) {
       core.info(
-        `Skipping Barnacle candidate labels for maintainer-authored PR #${pullRequest.number}.`,
+        `Skipping PR auto-response checks for #${pullRequest.number} because ClawSweeper owns ${PROOF_SUFFICIENT_LABEL}.`,
       );
-    } else {
-      await applyPullRequestCandidateLabels(github, context, core, pullRequest, labelSet);
+      return;
+    }
+
+    if (isAutomationUser(pullRequest.user)) {
+      await removeLabels(github, context, pullRequest.number, [activePrLimitLabel], labelSet);
+      core.info(`Skipping active PR limit for GitHub App-authored PR #${pullRequest.number}.`);
+    }
+
+    await applyPullRequestCandidateLabels(github, context, core, pullRequest, labelSet);
+
+    if (isLabelEvent && eventLabel === skillCloseLabel && isAutomationActor(context)) {
+      core.info(
+        `Skipping duplicate PR auto-response for automation-applied ${skillCloseLabel} on #${pullRequest.number}.`,
+      );
+      return;
     }
 
     if (labelSet.has(dirtyLabel)) {
-      await github.rest.issues.createComment({
-        owner: context.repo.owner,
-        repo: context.repo.repo,
-        issue_number: pullRequest.number,
-        body: noisyPrMessage,
-      });
-      await github.rest.issues.update({
-        owner: context.repo.owner,
-        repo: context.repo.repo,
-        issue_number: pullRequest.number,
-        state: "closed",
+      await applyResponseRule(github, context, pullRequest.number, {
+        message: noisyPrMessage,
       });
       return;
     }
     if (labelSet.has(spamLabel)) {
-      await github.rest.issues.update({
-        owner: context.repo.owner,
-        repo: context.repo.repo,
-        issue_number: pullRequest.number,
-        state: "closed",
-      });
-      await github.rest.issues.lock({
-        owner: context.repo.owner,
-        repo: context.repo.repo,
-        issue_number: pullRequest.number,
-        lock_reason: "spam",
+      await applyResponseRule(github, context, pullRequest.number, {
+        lock: true,
+        lockReason: "spam",
       });
       return;
     }
     if (labelSet.has(invalidLabel)) {
-      await github.rest.issues.update({
-        owner: context.repo.owner,
-        repo: context.repo.repo,
-        issue_number: pullRequest.number,
-        state: "closed",
-      });
+      await applyResponseRule(github, context, pullRequest.number, {});
       return;
     }
 
@@ -1001,37 +1351,19 @@ export async function runBarnacleAutoResponse({ github, context, core = console 
   }
 
   if (issue && labelSet.has(spamLabel)) {
-    await github.rest.issues.update({
-      owner: context.repo.owner,
-      repo: context.repo.repo,
-      issue_number: issue.number,
-      state: "closed",
-      state_reason: "not_planned",
-    });
-    await github.rest.issues.lock({
-      owner: context.repo.owner,
-      repo: context.repo.repo,
-      issue_number: issue.number,
-      lock_reason: "spam",
-    });
+    await applyResponseRule(github, context, issue.number, issueSpamRule);
     return;
   }
 
   if (issue && labelSet.has(invalidLabel)) {
-    await github.rest.issues.update({
-      owner: context.repo.owner,
-      repo: context.repo.repo,
-      issue_number: issue.number,
-      state: "closed",
-      state_reason: "not_planned",
-    });
+    await applyResponseRule(github, context, issue.number, issueInvalidRule);
     return;
   }
 
   if (pullRequest && labelSet.has(activePrLimitOverrideLabel)) {
     labelSet.delete(activePrLimitLabel);
   }
-  if (pullRequest && isClownfishPullRequest(pullRequest)) {
+  if (pullRequest && (isAutomationPullRequest(pullRequest) || isAutomationUser(pullRequest.user))) {
     await removeLabels(github, context, pullRequest.number, [activePrLimitLabel], labelSet);
   }
 
@@ -1040,30 +1372,5 @@ export async function runBarnacleAutoResponse({ github, context, core = console 
     return;
   }
 
-  const issueNumber = target.number;
-
-  await github.rest.issues.createComment({
-    owner: context.repo.owner,
-    repo: context.repo.repo,
-    issue_number: issueNumber,
-    body: rule.message,
-  });
-
-  if (rule.close) {
-    await github.rest.issues.update({
-      owner: context.repo.owner,
-      repo: context.repo.repo,
-      issue_number: issueNumber,
-      state: "closed",
-    });
-  }
-
-  if (rule.lock) {
-    await github.rest.issues.lock({
-      owner: context.repo.owner,
-      repo: context.repo.repo,
-      issue_number: issueNumber,
-      lock_reason: rule.lockReason ?? "resolved",
-    });
-  }
+  await applyResponseRule(github, context, target.number, rule);
 }

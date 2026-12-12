@@ -1,13 +1,15 @@
+/**
+ * Runtime contract coverage for deprecated GPT-5 prompt overlays.
+ * Keeps provider-owned overlay compatibility aligned with SDK fixture inputs.
+ */
 import {
   GPT5_CONTRACT_MODEL_ID,
   GPT5_PREFIXED_CONTRACT_MODEL_ID,
   NON_GPT5_CONTRACT_MODEL_ID,
   NON_OPENAI_CONTRACT_PROVIDER_ID,
   CODEX_CONTRACT_PROVIDER_ID,
-  OPENAI_CODEX_CONTRACT_PROVIDER_ID,
   OPENAI_CONTRACT_PROVIDER_ID,
   openAiPluginPersonalityConfig,
-  sharedGpt5PersonalityConfig,
 } from "openclaw/plugin-sdk/agent-runtime-test-contracts";
 import { describe, expect, it } from "vitest";
 import { resolveGpt5SystemPromptContribution } from "./gpt5-prompt-overlay.js";
@@ -21,24 +23,28 @@ describe("GPT-5 prompt overlay runtime contract", () => {
 
     expect(contribution?.stablePrefix).toContain("<persona_latch>");
     expect(contribution?.sectionOverrides?.interaction_style).toContain(
-      "This is a live chat, not a memo.",
+      "Live chat: short, natural, human.",
+    );
+    expect(contribution?.sectionOverrides?.interaction_style).not.toContain(
+      "Heartbeat = useful proactive progress",
     );
   });
 
-  it("lets the shared GPT-5 overlay config disable friendly style without removing the behavior contract", () => {
+  it("does not automatically add heartbeat philosophy to scheduled GPT-5 turns", () => {
     const contribution = resolveGpt5SystemPromptContribution({
-      providerId: NON_OPENAI_CONTRACT_PROVIDER_ID,
-      modelId: GPT5_PREFIXED_CONTRACT_MODEL_ID,
-      config: sharedGpt5PersonalityConfig("off"),
+      providerId: OPENAI_CONTRACT_PROVIDER_ID,
+      modelId: GPT5_CONTRACT_MODEL_ID,
+      trigger: "cron",
     });
 
-    expect(contribution?.stablePrefix).toContain("<persona_latch>");
-    expect(contribution?.sectionOverrides).toEqual({});
+    expect(contribution?.sectionOverrides?.interaction_style).not.toContain(
+      "Heartbeat = useful proactive progress",
+    );
   });
 
   it("scopes OpenAI plugin personality fallback to OpenAI-family GPT-5 providers", () => {
     const openAiContribution = resolveGpt5SystemPromptContribution({
-      providerId: OPENAI_CODEX_CONTRACT_PROVIDER_ID,
+      providerId: OPENAI_CONTRACT_PROVIDER_ID,
       modelId: GPT5_CONTRACT_MODEL_ID,
       config: openAiPluginPersonalityConfig("off"),
     });
@@ -49,10 +55,10 @@ describe("GPT-5 prompt overlay runtime contract", () => {
     });
 
     expect(openAiContribution?.stablePrefix).toContain("<persona_latch>");
-    expect(openAiContribution?.sectionOverrides).toEqual({});
+    expect(openAiContribution?.sectionOverrides).toStrictEqual({});
     expect(nonOpenAiContribution?.stablePrefix).toContain("<persona_latch>");
     expect(nonOpenAiContribution?.sectionOverrides?.interaction_style).toContain(
-      "This is a live chat, not a memo.",
+      "Live chat: short, natural, human.",
     );
   });
 
@@ -64,15 +70,15 @@ describe("GPT-5 prompt overlay runtime contract", () => {
     });
 
     expect(contribution?.stablePrefix).toContain("<persona_latch>");
-    expect(contribution?.sectionOverrides).toEqual({});
+    expect(contribution?.sectionOverrides).toStrictEqual({});
   });
 
-  it("does not apply GPT-5 overlays to non-GPT-5 models", () => {
-    expect(
-      resolveGpt5SystemPromptContribution({
-        providerId: OPENAI_CONTRACT_PROVIDER_ID,
-        modelId: NON_GPT5_CONTRACT_MODEL_ID,
-      }),
-    ).toBeUndefined();
-  });
+  it.each([NON_GPT5_CONTRACT_MODEL_ID, "gpt-oss-120b", "o3", "codex-mini-latest"])(
+    "does not apply GPT-5 overlays to %s",
+    (modelId) => {
+      expect(
+        resolveGpt5SystemPromptContribution({ providerId: OPENAI_CONTRACT_PROVIDER_ID, modelId }),
+      ).toBeUndefined();
+    },
+  );
 });

@@ -1,147 +1,65 @@
-## Summary
+<!--
+Optional linked context:
+Add a visible `Closes #<issue-number>` or `Related: #<issue-number>` line
+below this comment.
 
-Describe the problem and fix in 2–5 bullets:
+Write for someone who uses OpenClaw but has not read the code. The title and
+opening problem statement should make sense without the diff or linked issue.
 
-If this PR fixes a plugin beta-release blocker, title it `fix(<plugin-id>): beta blocker - <summary>` and link the matching `Beta blocker: <plugin-name> - <summary>` issue labeled `beta-blocker`. Contributors cannot label PRs, so the title is the PR-side signal for maintainers and automation.
+Required PR title:
+type: <what changes for the person affected>
+Types: feat, fix, improve, refactor, docs, chore.
+Use a parenthesized scope only when it helps that reader.
 
-- Problem:
-- Why it matters:
-- What changed:
-- What did NOT change (scope boundary):
+Name the affected task and the symptom or outcome, not the implementation:
+Good: fix: keep automations running when you open another chat
+Bad: fix(cron): guard missing session IDs during authority restoration
+Good: fix: let users sign in again after their session expires
+Bad: fix(auth): add a null check to the token refresh handler
 
-## Change Type (select all)
+For internal-only work, name the actual developer or operator workflow affected.
 
-- [ ] Bug fix
-- [ ] Feature
-- [ ] Refactor required for the fix
-- [ ] Docs
-- [ ] Security hardening
-- [ ] Chore/infra
+For fork branch edits, follow CONTRIBUTING.md.
+-->
 
-## Scope (select all touched areas)
+## What Problem This Solves
 
-- [ ] Gateway / orchestration
-- [ ] Skills / tool execution
-- [ ] Auth / tokens
-- [ ] Memory / storage
-- [ ] Integrations
-- [ ] API / contracts
-- [ ] UI / DX
-- [ ] CI/CD / infra
+<!--
+Describe the concrete user, product, or operational problem.
+What prompted this PR? Write for a reviewer who wasn't there. If a report or
+incident led to the change, give just enough of the example to explain what
+someone was trying to do, what happened instead, and why that mattered. For a
+feature or preventive change, name the task or risk that motivated it without
+presenting a possible failure as something that already happened.
 
-## Linked Issue/PR
+Good: "I asked the agent to run a command I'd just tested in my terminal. It
+quoted an earlier CLI error as its reason for declining, so I never got to see
+whether the same command worked from the agent's shell."
+Too vague: "The CLI error can lead to unintended behavior."
+-->
 
-- Closes #
-- Related #
-- [ ] This PR fixes a bug or regression
+## User Impact
 
-## Root Cause (if applicable)
+<!--
+What can the affected person do or expect after this change? Name any required
+action and material risk, including breaking changes or migrations. For internal
+work, describe the workflow outcome and say when there is no user-visible change.
+-->
 
-For bug fixes or regressions, explain why this happened, not just what changed. Otherwise write `N/A`. If the cause is unclear, write `Unknown`.
+## Why This Change Was Made
 
-- Root cause:
-- Missing detection / guardrail:
-- Contributing context (if known):
-
-## Regression Test Plan (if applicable)
-
-For bug fixes or regressions, name the smallest reliable test coverage that should catch this. Otherwise write `N/A`.
-
-- Coverage level that should have caught this:
-  - [ ] Unit test
-  - [ ] Seam / integration test
-  - [ ] End-to-end test
-  - [ ] Existing coverage already sufficient
-- Target test or file:
-- Scenario the test should lock in:
-- Why this is the smallest reliable guardrail:
-- Existing test that already covers this (if any):
-- If no new test is added, why not:
-
-## User-visible / Behavior Changes
-
-List user-visible changes (including defaults/config).  
-If none, write `None`.
-
-## Diagram (if applicable)
-
-For UI changes or non-trivial logic flows, include a small ASCII diagram reviewers can scan quickly. Otherwise write `N/A`.
-
-```text
-Before:
-[user action] -> [old state]
-
-After:
-[user action] -> [new state] -> [result]
-```
-
-## Security Impact (required)
-
-- New permissions/capabilities? (`Yes/No`)
-- Secrets/tokens handling changed? (`Yes/No`)
-- New/changed network calls? (`Yes/No`)
-- Command/tool execution surface changed? (`Yes/No`)
-- Data access scope changed? (`Yes/No`)
-- If any `Yes`, explain risk + mitigation:
-
-## Repro + Verification
-
-### Environment
-
-- OS:
-- Runtime/container:
-- Model/provider:
-- Integration/channel (if any):
-- Relevant config (redacted):
-
-### Steps
-
-1.
-2.
-3.
-
-### Expected
-
--
-
-### Actual
-
--
+<!--
+Why address the problem this way? Explain the decision the diff can't show.
+For example, why remove the instructions from an error but keep the check that
+refused the call? Mention an alternative only if it helps explain that choice.
+-->
 
 ## Evidence
 
-Attach at least one:
-
-- [ ] Failing test/log before + passing after
-- [ ] Trace/log snippets
-- [ ] Screenshot/recording
-- [ ] Perf numbers (if relevant)
-
-## Human Verification (required)
-
-What you personally verified (not just CI), and how:
-
-- Verified scenarios:
-- Edge cases checked:
-- What you did **not** verify:
-
-## Review Conversations
-
-- [ ] I replied to or resolved every bot review conversation I addressed in this PR.
-- [ ] I left unresolved only the conversations that still need reviewer or maintainer judgment.
-
-If a bot review conversation is addressed by this PR, resolve that conversation yourself. Do not leave bot review conversation cleanup for maintainers.
-
-## Compatibility / Migration
-
-- Backward compatible? (`Yes/No`)
-- Config/env changes? (`Yes/No`)
-- Migration needed? (`Yes/No`)
-- If yes, exact upgrade steps:
-
-## Risks and Mitigations
-
-List only real risks for this PR. Add/remove entries as needed. If none, write `None`.
-
-- Risk:
-  - Mitigation:
+<!--
+Say what you checked, what you observed, and what remains unknown. If you did
+not exercise the affected behavior, say so. Report inspection, focused tests,
+and CI only for what they showed; a planned check is not a result. Keep gaps
+visible and link long output. For visual changes, follow the PR visual-proof standard:
+https://github.com/openclaw/openclaw/blob/main/.agents/skills/openclaw-pr-maintainer/references/media.md#pr-visual-proof
+-->

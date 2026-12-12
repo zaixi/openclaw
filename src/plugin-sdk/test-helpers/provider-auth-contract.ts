@@ -1,25 +1,25 @@
+// Provider auth contract helpers define reusable tests for provider auth implementations.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { clearRuntimeAuthProfileStoreSnapshots, type AuthProfileStore } from "../agent-runtime.js";
+import { clearRuntimeAuthProfileStoreSnapshots } from "../../agents/auth-profiles/runtime-snapshots.js";
+import type { AuthProfileStore } from "../../agents/auth-profiles/types.js";
+import {
+  registerProviderPlugins as registerProviders,
+  requireRegisteredProvider as requireProvider,
+} from "../../test-utils/plugin-registration.js";
 import { createNonExitingRuntime } from "../runtime.js";
-import type {
-  WizardMultiSelectParams,
-  WizardPrompter,
-  WizardProgress,
-  WizardSelectParams,
-} from "../setup.js";
-import { registerProviders, requireProvider } from "./contracts-testkit.js";
+import type { WizardMultiSelectParams, WizardPrompter, WizardSelectParams } from "../setup.js";
 
-type LoginOpenAICodexOAuth =
-  (typeof import("openclaw/plugin-sdk/provider-auth-login"))["loginOpenAICodexOAuth"];
-type GithubCopilotLoginCommand =
-  (typeof import("openclaw/plugin-sdk/provider-auth-login"))["githubCopilotLoginCommand"];
+type LoginOpenAICodexOAuth = (params: unknown) => Promise<{
+  access: string;
+  refresh: string;
+  expires: number;
+  email?: string;
+} | null>;
 type EnsureAuthProfileStore =
   typeof import("openclaw/plugin-sdk/provider-auth").ensureAuthProfileStore;
 type ListProfilesForProvider =
   typeof import("openclaw/plugin-sdk/provider-auth").listProfilesForProvider;
 
-const loginOpenAICodexOAuthMock = vi.hoisted(() => vi.fn<LoginOpenAICodexOAuth>());
-const githubCopilotLoginCommandMock = vi.hoisted(() => vi.fn<GithubCopilotLoginCommand>());
 const ensureAuthProfileStoreMock = vi.hoisted(() => vi.fn<EnsureAuthProfileStore>());
 const listProfilesForProviderMock = vi.hoisted(() => vi.fn<ListProfilesForProvider>());
 
@@ -27,11 +27,12 @@ export type ProviderAuthContractPluginLoader = () => Promise<{
   default: Parameters<typeof registerProviders>[0];
 }>;
 
+type OpenAICodexProviderAuthContractOptions = {
+  expectedCodexDefaultModel: string;
+  loginOpenAICodexOAuthMock: ReturnType<typeof vi.fn<LoginOpenAICodexOAuth>>;
+};
+
 function buildPrompter(): WizardPrompter {
-  const progress: WizardProgress = {
-    update() {},
-    stop() {},
-  };
   return {
     intro: async () => {},
     outro: async () => {},
@@ -46,7 +47,7 @@ function buildPrompter(): WizardPrompter {
     multiselect: async <T>(params: WizardMultiSelectParams<T>) => params.initialValues ?? [],
     text: async () => "",
     confirm: async () => false,
-    progress: () => progress,
+    progress: () => ({ update() {}, stop() {} }),
   };
 }
 
@@ -63,59 +64,45 @@ function buildAuthContext() {
   };
 }
 
+async function loadProvider(load: ProviderAuthContractPluginLoader, id: string) {
+  const { default: plugin } = await load();
+  return requireProvider(await registerProviders(plugin), id);
+}
+
 function createJwt(payload: Record<string, unknown>): string {
   const header = Buffer.from(JSON.stringify({ alg: "none", typ: "JWT" })).toString("base64url");
   const body = Buffer.from(JSON.stringify(payload)).toString("base64url");
   return `${header}.${body}.signature`;
 }
 
-function buildOpenAICodexOAuthResult(params: {
-  profileId: string;
-  access: string;
-  refresh: string;
-  expires: number;
-  email?: string;
-}) {
+async function withStdinTTY<T>(isTTY: boolean, run: () => Promise<T>): Promise<T> {
+  const stdin = process.stdin;
+  const previous = Object.getOwnPropertyDescriptor(stdin, "isTTY");
+  Object.defineProperty(stdin, "isTTY", { configurable: true, enumerable: true, get: () => isTTY });
+  try {
+    return await run();
+  } finally {
+    if (previous) {
+      Object.defineProperty(stdin, "isTTY", previous);
+    } else {
+      Reflect.deleteProperty(stdin, "isTTY");
+    }
+  }
+}
+
+function copilotProfile(token: string, storeSecret = false) {
   return {
-    profiles: [
-      {
-        profileId: params.profileId,
-        credential: {
-          type: "oauth" as const,
-          provider: "openai-codex",
-          access: params.access,
-          refresh: params.refresh,
-          expires: params.expires,
-          ...(params.email ? { email: params.email } : {}),
-        },
-      },
-    ],
-    configPatch: {
-      agents: {
-        defaults: {
-          models: {
-            "openai-codex/gpt-5.5": {},
-          },
-        },
-      },
-    },
-    defaultModel: "openai-codex/gpt-5.5",
-    notes: undefined,
+    profileId: "github-copilot:github",
+    credential: { type: "token", provider: "github-copilot", token },
+    ...(storeSecret
+      ? { secretStorage: { kind: "store", namePrefix: "GITHUB_COPILOT_TOKEN" } }
+      : {}),
   };
 }
 
-function installSharedAuthProfileStoreHooks(state: { authStore: AuthProfileStore }) {
+function installSharedAuthProfileStoreHooks() {
+  const state: { authStore: AuthProfileStore } = { authStore: { version: 1, profiles: {} } };
   beforeEach(() => {
-    vi.doMock("openclaw/plugin-sdk/provider-auth-login", async () => {
-      const actual = await vi.importActual<
-        typeof import("openclaw/plugin-sdk/provider-auth-login")
-      >("openclaw/plugin-sdk/provider-auth-login");
-      return {
-        ...actual,
-        loginOpenAICodexOAuth: loginOpenAICodexOAuthMock,
-        githubCopilotLoginCommand: githubCopilotLoginCommandMock,
-      };
-    });
     vi.doMock("openclaw/plugin-sdk/provider-auth", async () => {
       const actual = await vi.importActual<typeof import("openclaw/plugin-sdk/provider-auth")>(
         "openclaw/plugin-sdk/provider-auth",
@@ -138,244 +125,283 @@ function installSharedAuthProfileStoreHooks(state: { authStore: AuthProfileStore
   });
 
   afterEach(() => {
-    loginOpenAICodexOAuthMock.mockReset();
-    githubCopilotLoginCommandMock.mockReset();
     ensureAuthProfileStoreMock.mockReset();
     listProfilesForProviderMock.mockReset();
     clearRuntimeAuthProfileStoreSnapshots();
   });
+  return state;
 }
 
-export function describeOpenAICodexProviderAuthContract(load: ProviderAuthContractPluginLoader) {
-  const state = {
-    authStore: { version: 1, profiles: {} } as AuthProfileStore,
-  };
+export function describeOpenAICodexProviderAuthContract(
+  load: ProviderAuthContractPluginLoader,
+  options: OpenAICodexProviderAuthContractOptions,
+) {
+  const { expectedCodexDefaultModel, loginOpenAICodexOAuthMock } = options;
 
-  describe("openai-codex provider auth contract", () => {
-    installSharedAuthProfileStoreHooks(state);
+  describe("openai provider ChatGPT auth contract", () => {
+    installSharedAuthProfileStoreHooks();
 
-    async function expectStableFallbackProfile(params: { access: string; profileId: string }) {
-      const { default: openAIPlugin } = await load();
-      const provider = requireProvider(await registerProviders(openAIPlugin), "openai-codex");
-      loginOpenAICodexOAuthMock.mockResolvedValueOnce({
+    async function expectOAuthProfile(params: {
+      access: string;
+      profileId: string;
+      email?: string;
+      loginEmail?: string;
+    }) {
+      const provider = await loadProvider(load, "openai");
+      const tokens = {
         refresh: "refresh-token",
         access: params.access,
         expires: 1_700_000_000_000,
-      });
+      };
+      loginOpenAICodexOAuthMock.mockResolvedValueOnce({ ...tokens, email: params.loginEmail });
       const result = await provider.auth[0]?.run(buildAuthContext() as never);
-      expect(result).toEqual(
-        buildOpenAICodexOAuthResult({
-          profileId: params.profileId,
-          access: params.access,
-          refresh: "refresh-token",
-          expires: 1_700_000_000_000,
-        }),
-      );
+      expect(result).toEqual({
+        profiles: [
+          {
+            profileId: params.profileId,
+            credential: {
+              type: "oauth",
+              provider: "openai",
+              ...tokens,
+              ...(params.email ? { email: params.email } : {}),
+            },
+          },
+        ],
+        configPatch: { agents: { defaults: { models: { [expectedCodexDefaultModel]: {} } } } },
+        defaultModel: expectedCodexDefaultModel,
+        notes: undefined,
+      });
     }
 
-    async function getProvider() {
-      const { default: openAIPlugin } = await load();
-      return requireProvider(await registerProviders(openAIPlugin), "openai-codex");
-    }
-
-    it("keeps OAuth auth results provider-owned", async () => {
-      const provider = await getProvider();
-      loginOpenAICodexOAuthMock.mockResolvedValueOnce({
-        email: "user@example.com",
-        refresh: "refresh-token",
+    const stableProfile = (identity: string) =>
+      `openai:id-${Buffer.from(identity, "utf8").toString("base64url")}`;
+    it.each([
+      {
+        name: "keeps OAuth auth results provider-owned",
+        profileId: "openai:user@example.com",
         access: "access-token",
-        expires: 1_700_000_000_000,
-      });
-
-      const result = await provider.auth[0]?.run(buildAuthContext() as never);
-
-      expect(result).toEqual(
-        buildOpenAICodexOAuthResult({
-          profileId: "openai-codex:user@example.com",
-          access: "access-token",
-          refresh: "refresh-token",
-          expires: 1_700_000_000_000,
-          email: "user@example.com",
+        email: "user@example.com",
+        loginEmail: "user@example.com",
+      },
+      {
+        name: "backfills OAuth email from the JWT profile claim",
+        access: createJwt({ "https://api.openai.com/profile": { email: "jwt-user@example.com" } }),
+        profileId: "openai:jwt-user@example.com",
+        email: "jwt-user@example.com",
+      },
+      {
+        name: "uses a stable fallback id when JWT email is missing",
+        access: createJwt({
+          "https://api.openai.com/auth": { chatgpt_account_user_id: "user-123__acct-456" },
         }),
-      );
-    });
-
-    it("backfills OAuth email from the JWT profile claim", async () => {
-      const provider = await getProvider();
-      const access = createJwt({
-        "https://api.openai.com/profile": {
-          email: "jwt-user@example.com",
-        },
-      });
-      loginOpenAICodexOAuthMock.mockResolvedValueOnce({
-        refresh: "refresh-token",
-        access,
-        expires: 1_700_000_000_000,
-      });
-
-      const result = await provider.auth[0]?.run(buildAuthContext() as never);
-
-      expect(result).toEqual(
-        buildOpenAICodexOAuthResult({
-          profileId: "openai-codex:jwt-user@example.com",
-          access,
-          refresh: "refresh-token",
-          expires: 1_700_000_000_000,
-          email: "jwt-user@example.com",
-        }),
-      );
-    });
-
-    it("uses a stable fallback id when JWT email is missing", async () => {
-      const access = createJwt({
-        "https://api.openai.com/auth": {
-          chatgpt_account_user_id: "user-123__acct-456",
-        },
-      });
-      const expectedStableId = Buffer.from("user-123__acct-456", "utf8").toString("base64url");
-      await expectStableFallbackProfile({
-        access,
-        profileId: `openai-codex:id-${expectedStableId}`,
-      });
-    });
-
-    it("uses iss and sub to build a stable fallback id when auth claims are missing", async () => {
-      const access = createJwt({
-        iss: "https://accounts.openai.com",
-        sub: "user-abc",
-      });
-      const expectedStableId = Buffer.from("https://accounts.openai.com|user-abc").toString(
-        "base64url",
-      );
-      await expectStableFallbackProfile({
-        access,
-        profileId: `openai-codex:id-${expectedStableId}`,
-      });
-    });
-
-    it("uses sub alone to build a stable fallback id when iss is missing", async () => {
-      const access = createJwt({
-        sub: "user-abc",
-      });
-      const expectedStableId = Buffer.from("user-abc").toString("base64url");
-      await expectStableFallbackProfile({
-        access,
-        profileId: `openai-codex:id-${expectedStableId}`,
-      });
-    });
-
-    it("falls back to the default profile when JWT parsing yields no identity", async () => {
-      const provider = await getProvider();
-      loginOpenAICodexOAuthMock.mockResolvedValueOnce({
-        refresh: "refresh-token",
+        profileId: stableProfile("user-123__acct-456"),
+      },
+      {
+        name: "uses iss and sub to build a stable fallback id when auth claims are missing",
+        access: createJwt({ iss: "https://accounts.openai.com", sub: "user-abc" }),
+        profileId: stableProfile("https://accounts.openai.com|user-abc"),
+      },
+      {
+        name: "uses sub alone to build a stable fallback id when iss is missing",
+        access: createJwt({ sub: "user-abc" }),
+        profileId: stableProfile("user-abc"),
+      },
+      {
+        name: "falls back to the default profile when JWT parsing yields no identity",
         access: "not-a-jwt-token",
-        expires: 1_700_000_000_000,
-      });
+        profileId: "openai:default",
+      },
+    ])("$name", expectOAuthProfile);
 
-      const result = await provider.auth[0]?.run(buildAuthContext() as never);
-
-      expect(result).toEqual(
-        buildOpenAICodexOAuthResult({
-          profileId: "openai-codex:default",
-          access: "not-a-jwt-token",
-          refresh: "refresh-token",
-          expires: 1_700_000_000_000,
-        }),
-      );
-    });
-
-    it("keeps OAuth failures non-fatal at the provider layer", async () => {
-      const provider = await getProvider();
+    it("surfaces OAuth failures instead of silently succeeding with no profiles", async () => {
+      const provider = await loadProvider(load, "openai");
       loginOpenAICodexOAuthMock.mockRejectedValueOnce(new Error("oauth failed"));
 
-      await expect(provider.auth[0]?.run(buildAuthContext() as never)).resolves.toEqual({
-        profiles: [],
-      });
+      await expect(provider.auth[0]?.run(buildAuthContext() as never)).rejects.toThrow(
+        "oauth failed",
+      );
     });
   });
 }
 
-export function describeGithubCopilotProviderAuthContract(load: ProviderAuthContractPluginLoader) {
-  const state = {
-    authStore: { version: 1, profiles: {} } as AuthProfileStore,
-  };
-
+export function describeGithubCopilotProviderAuthContract(
+  load: ProviderAuthContractPluginLoader,
+  defaultModel: string,
+) {
   describe("github-copilot provider auth contract", () => {
-    installSharedAuthProfileStoreHooks(state);
+    const state = installSharedAuthProfileStoreHooks();
+    const getProvider = () => loadProvider(load, "github-copilot");
 
-    async function getProvider() {
-      const { default: githubCopilotPlugin } = await load();
-      return requireProvider(await registerProviders(githubCopilotPlugin), "github-copilot");
+    async function runDeviceAuthWithFakeTimers<T>(
+      run: () => T | Promise<T>,
+      openUrl: (url: string) => Promise<void>,
+    ): Promise<T> {
+      vi.useFakeTimers();
+      try {
+        const deviceCodeShown = new Promise<void>((resolve) => {
+          vi.mocked(openUrl).mockImplementation(async () => resolve());
+        });
+        const pending = Promise.resolve(run());
+        const openedBeforeCompletion = await Promise.race([
+          deviceCodeShown.then(() => true),
+          pending.then(() => false),
+        ]);
+        expect(openedBeforeCompletion).toBe(true);
+        // Browser handoff follows the profile, device-code, and prompt work.
+        await vi.advanceTimersByTimeAsync(1_000);
+        return await pending;
+      } finally {
+        vi.useRealTimers();
+      }
     }
 
-    it("keeps device auth results provider-owned", async () => {
+    function resolveFetchTarget(input: unknown): string {
+      return typeof input === "string"
+        ? input
+        : input instanceof URL
+          ? input.toString()
+          : input instanceof Request
+            ? input.url
+            : String(input);
+    }
+
+    it("keeps existing device auth results provider-owned", async () => {
       const provider = await getProvider();
+      stubGitHubDeviceFlowFetch();
       state.authStore.profiles["github-copilot:github"] = {
         type: "token",
         provider: "github-copilot",
         token: "github-device-token",
       };
 
-      const stdin = process.stdin as NodeJS.ReadStream & { isTTY?: boolean };
-      const hadOwnIsTTY = Object.prototype.hasOwnProperty.call(stdin, "isTTY");
-      const previousIsTTYDescriptor = Object.getOwnPropertyDescriptor(stdin, "isTTY");
-      Object.defineProperty(stdin, "isTTY", {
-        configurable: true,
-        enumerable: true,
-        get: () => true,
-      });
-
-      try {
-        const result = await provider.auth[0]?.run(buildAuthContext() as never);
-        expect(githubCopilotLoginCommandMock).toHaveBeenCalledWith(
-          { yes: true, profileId: "github-copilot:github" },
-          expect.any(Object),
-        );
-        expect(result).toEqual({
-          profiles: [
+      await withStdinTTY(true, async () => {
+        const result = await provider.auth[0]?.run({
+          ...buildAuthContext(),
+          existingProfiles: [
             {
               profileId: "github-copilot:github",
-              credential: {
-                type: "token",
-                provider: "github-copilot",
-                token: "github-device-token",
-              },
+              credential: state.authStore.profiles["github-copilot:github"],
             },
           ],
-          defaultModel: "github-copilot/claude-opus-4.7",
+        } as never);
+        expect(result).toEqual({
+          profiles: [copilotProfile("github-device-token")],
+          defaultModel,
         });
-      } finally {
-        if (previousIsTTYDescriptor) {
-          Object.defineProperty(stdin, "isTTY", previousIsTTYDescriptor);
-        } else if (!hadOwnIsTTY) {
-          delete (stdin as { isTTY?: boolean }).isTTY;
-        }
-      }
-    });
-
-    it("keeps auth gated on interactive TTYs", async () => {
-      const provider = await getProvider();
-      const stdin = process.stdin as NodeJS.ReadStream & { isTTY?: boolean };
-      const hadOwnIsTTY = Object.prototype.hasOwnProperty.call(stdin, "isTTY");
-      const previousIsTTYDescriptor = Object.getOwnPropertyDescriptor(stdin, "isTTY");
-      Object.defineProperty(stdin, "isTTY", {
-        configurable: true,
-        enumerable: true,
-        get: () => false,
       });
-
-      try {
-        await expect(provider.auth[0]?.run(buildAuthContext() as never)).resolves.toEqual({
-          profiles: [],
-        });
-        expect(githubCopilotLoginCommandMock).not.toHaveBeenCalled();
-      } finally {
-        if (previousIsTTYDescriptor) {
-          Object.defineProperty(stdin, "isTTY", previousIsTTYDescriptor);
-        } else if (!hadOwnIsTTY) {
-          delete (stdin as { isTTY?: boolean }).isTTY;
-        }
-      }
     });
+
+    function stubGitHubDeviceFlowFetch(
+      outcome?: { accessToken: string } | { error: "access_denied" | "expired_token" },
+    ) {
+      const api = "https://api.individual.githubcopilot.com";
+      const responses = new Map<string, unknown>([
+        ["https://api.github.com/copilot_internal/user", { endpoints: { api } }],
+        [
+          `${api}/models`,
+          {
+            data: [
+              {
+                id: defaultModel.replace("github-copilot/", ""),
+                name: "Contract starter model",
+                model_picker_enabled: true,
+                model_picker_category: "versatile",
+                policy: { state: "enabled" },
+                capabilities: {
+                  type: "chat",
+                  limits: { max_context_window_tokens: 200_000, max_output_tokens: 64_000 },
+                  supports: { streaming: true, tool_calls: true },
+                },
+              },
+            ],
+          },
+        ],
+      ]);
+      if (outcome) {
+        responses.set("https://github.com/login/device/code", {
+          device_code: "device-code-stub",
+          user_code: "ABCD-1234",
+          verification_uri: "https://github.com/login/device",
+          expires_in: 900,
+          interval: 0,
+        });
+        responses.set(
+          "https://github.com/login/oauth/access_token",
+          "accessToken" in outcome
+            ? { access_token: outcome.accessToken, token_type: "bearer" }
+            : { error: outcome.error },
+        );
+      }
+      const fetchMock = vi.fn(async (input: unknown) => {
+        const target = resolveFetchTarget(input);
+        if (!responses.has(target)) {
+          throw new Error(`unexpected fetch in github-copilot device flow stub: ${target}`);
+        }
+        return Response.json(responses.get(target));
+      });
+      vi.stubGlobal("fetch", fetchMock);
+      return fetchMock;
+    }
+
+    function buildSpyAuthContext() {
+      const ctx = {
+        ...buildAuthContext(),
+        openUrl: vi.fn(async (_url: string) => {}),
+      };
+      ctx.prompter.note = vi.fn(async () => {});
+      return ctx;
+    }
+
+    async function runDeviceFlow(outcome: Parameters<typeof stubGitHubDeviceFlowFetch>[0]) {
+      const provider = await getProvider();
+      stubGitHubDeviceFlowFetch(outcome);
+      const ctx = buildSpyAuthContext();
+      const result = await runDeviceAuthWithFakeTimers(
+        () => provider.auth[0]?.run(ctx as never),
+        ctx.openUrl,
+      );
+      return { result, ctx };
+    }
+
+    afterEach(() => {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    });
+
+    it("keeps device auth results provider-owned", async () => {
+      const { result, ctx } = await runDeviceFlow({ accessToken: "github-device-token" });
+
+      expect(result).toEqual({
+        profiles: [copilotProfile("github-device-token", true)],
+        defaultModel,
+      });
+      expect(ctx.openUrl).toHaveBeenCalledWith("https://github.com/login/device");
+      const noteCalls = (ctx.prompter.note as ReturnType<typeof vi.fn>).mock.calls;
+      const codeNote = noteCalls.find(
+        ([msg]) => typeof msg === "string" && msg.includes("ABCD-1234"),
+      );
+      expect(codeNote).toBeDefined();
+      expect(codeNote?.[0]).toContain("https://github.com/login/device");
+    });
+
+    it("supports non-interactive (GUI/RPC) auth contexts without a TTY", async () => {
+      await withStdinTTY(false, async () => {
+        const { result } = await runDeviceFlow({ accessToken: "rpc-client-token" });
+        expect(result?.profiles).toEqual([copilotProfile("rpc-client-token", true)]);
+      });
+    });
+
+    it.each([
+      ["access_denied", "device_code_denied"],
+      ["expired_token", "device_code_expired"],
+    ] as const)(
+      "rejects %s with a typed failure instead of empty profiles",
+      async (error, reason) => {
+        await expect(runDeviceFlow({ error })).rejects.toMatchObject({
+          name: "ProviderAuthFailure",
+          reason,
+        });
+      },
+    );
   });
 }

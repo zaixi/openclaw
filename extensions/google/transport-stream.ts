@@ -1,149 +1,151 @@
-import type { StreamFn } from "@mariozechner/pi-agent-core";
+import type { StreamFn } from "openclaw/plugin-sdk/agent-core";
 import {
-  calculateCost,
+  getApiProvider,
   getEnvApiKey,
+  resolveProviderContext,
   type Context,
   type Model,
-  type SimpleStreamOptions,
-  type ThinkingLevel,
-} from "@mariozechner/pi-ai";
-import { createProviderHttpError } from "openclaw/plugin-sdk/provider-http";
+  type ModelRequestHeaders,
+  type ProviderContext,
+} from "openclaw/plugin-sdk/llm";
+import { parseStrictNonNegativeInteger } from "openclaw/plugin-sdk/number-runtime";
+import { executeWithApiKeyRotation } from "openclaw/plugin-sdk/provider-auth-runtime";
 import {
+  createProviderHttpError,
+  providerOperationRetryConfig,
+  resolveProviderRequestHeaders,
+} from "openclaw/plugin-sdk/provider-http";
+import { omitNullRequestHeaders } from "openclaw/plugin-sdk/provider-request-headers";
+import {
+  buildAssistantMessage,
+  buildGoogleGenerationConfig,
+  buildGoogleSimpleThinking,
   buildGuardedModelFetch,
-  coerceTransportToolCallArguments,
+  consumeGoogleGenerateContentStream,
+  projectGoogleMessages,
+  createGoogleVideoPlaceholder,
+  GOOGLE_VIDEO_SLOT_OMISSION,
+  materializeGoogleVideoSlots,
+  prepareFinalModelRequestJson,
+  type GoogleVideoSlots,
+  requiresGoogleToolCallId,
+  convertGoogleTools,
+  type GoogleStreamChunk as GoogleSseChunk,
+  applyProviderPayloadHook,
   createEmptyTransportUsage,
   createWritableTransportEventStream,
   failTransportStream,
-  finalizeTransportStream,
   mergeTransportHeaders,
-  sanitizeTransportPayloadText,
-  stripSystemPromptCacheBoundary,
+  notifyProviderHttpResponse,
+  prepareSystemPrompt,
   transformTransportMessages,
-  type WritableTransportStream,
 } from "openclaw/plugin-sdk/provider-transport-runtime";
-import { normalizeLowercaseStringOrEmpty } from "openclaw/plugin-sdk/text-runtime";
-import { parseGeminiAuth } from "./gemini-auth.js";
-import { normalizeGoogleApiBaseUrl } from "./provider-policy.js";
 import {
-  isGoogleGemini25ThinkingBudgetModel,
+  isRecord,
+  normalizeLowercaseStringOrEmpty,
+  normalizeOptionalString,
+} from "openclaw/plugin-sdk/string-coerce-runtime";
+import { parseGeminiAuth } from "./gemini-auth.js";
+import { stripGoogleProviderPrefix } from "./model-id.js";
+import { readGooglePlanAuthError } from "./plan-errors.js";
+import { isGoogleGeminiTextModelId } from "./provider-models.js";
+import { isOfficialGoogleAiStudioBaseUrl, normalizeGoogleApiBaseUrl } from "./provider-policy.js";
+import { resolveGoogleVertexBaseUrlLocation } from "./src/google-api-base-url.js";
+import {
   isGoogleGemini3FlashModel,
   isGoogleGemini3ProModel,
   resolveGoogleGemini3ThinkingLevel,
-  stripInvalidGoogleThinkingBudget,
-  type GoogleThinkingInputLevel,
-  type GoogleThinkingLevel,
 } from "./thinking-api.js";
+import { collectGoogleTransportApiKeys } from "./transport-api-keys.js";
+import {
+  finalizeGoogleContinuationRequest,
+  type prepareGoogleContinuation,
+} from "./transport-continuation.js";
+import {
+  assertGoogleRequestSize,
+  replaceGooglePartWithText,
+  serializeGoogleRequest,
+} from "./transport-request-body.js";
+import { hasGoogleFirstResponseActivity, parseGoogleSseChunks } from "./transport-stream-sse.js";
+import type {
+  CanonicalGoogleTransportApi,
+  GoogleGenerateContentRequest,
+  GoogleSseAttempt,
+  GoogleSseAttemptParams,
+  GoogleTransportApi,
+  GoogleTransportModel,
+  GoogleTransportOptions,
+} from "./transport-stream-types.js";
+import { isGoogleVertexCredentialsMarker } from "./vertex-adc-config.js";
+import { resolveGoogleVertexAuthorizedUserHeaders } from "./vertex-adc.js";
 
-type GoogleTransportModel = Model<"google-generative-ai"> & {
-  headers?: Record<string, string>;
-  provider: string;
-};
+const GOOGLE_NATIVE_VIDEO_MIME: ReadonlySet<string> = new Set([
+  "video/mp4",
+  "video/mpeg",
+  "video/quicktime",
+  "video/avi",
+  "video/x-flv",
+  "video/mpg",
+  "video/webm",
+  "video/wmv",
+  "video/3gpp",
+]);
+const GOOGLE_VIDEO_MIME_OMISSION = "(video omitted: unsupported Google video MIME type)";
 
-type GoogleTransportOptions = SimpleStreamOptions & {
-  cachedContent?: string;
-  toolChoice?:
-    | "auto"
-    | "none"
-    | "any"
-    | "required"
-    | {
-        type: "function";
-        function: {
-          name: string;
-        };
-      };
-  thinking?: {
-    enabled: boolean;
-    budgetTokens?: number;
-    level?: GoogleThinkingLevel;
-  };
-};
+const GOOGLE_GEMINI3_FIRST_RESPONSE_RETRY_DEFAULT_MS = 45_000;
+const GOOGLE_GEMINI3_FIRST_RESPONSE_RETRY_ENV = "OPENCLAW_GOOGLE_GEMINI_FIRST_RESPONSE_RETRY_MS";
+// Compare Google-owned publisher resources without changing outbound request paths.
+const GOOGLE_VERTEX_MODEL_RESOURCE_PREFIX =
+  /^(?:projects\/[^/]+\/locations\/[^/]+\/)?publishers\/google\/models\//u;
 
-type GoogleGenerateContentRequest = {
-  cachedContent?: string;
-  contents: Array<Record<string, unknown>>;
-  generationConfig?: Record<string, unknown>;
-  systemInstruction?: Record<string, unknown>;
-  tools?: Array<Record<string, unknown>>;
-  toolConfig?: Record<string, unknown>;
-};
-
-type GoogleTransportContentBlock =
-  | { type: "text"; text: string; textSignature?: string }
-  | { type: "thinking"; thinking: string; thinkingSignature?: string }
-  | {
-      type: "toolCall";
-      id: string;
-      name: string;
-      arguments: Record<string, unknown>;
-      thoughtSignature?: string;
-    };
-
-type MutableAssistantOutput = {
-  role: "assistant";
-  content: Array<GoogleTransportContentBlock>;
-  api: "google-generative-ai";
-  provider: string;
-  model: string;
-  usage: {
-    input: number;
-    output: number;
-    cacheRead: number;
-    cacheWrite: number;
-    totalTokens: number;
-    cost: { input: number; output: number; cacheRead: number; cacheWrite: number; total: number };
-  };
-  stopReason: string;
-  timestamp: number;
-  responseId?: string;
-  errorMessage?: string;
-};
-
-type GoogleSseChunk = {
-  responseId?: string;
-  candidates?: Array<{
-    content?: {
-      parts?: Array<{
-        text?: string;
-        thought?: boolean;
-        thoughtSignature?: string;
-        functionCall?: {
-          id?: string;
-          name?: string;
-          args?: Record<string, unknown>;
-        };
-      }>;
-    };
-    finishReason?: string;
-  }>;
-  usageMetadata?: {
-    promptTokenCount?: number;
-    cachedContentTokenCount?: number;
-    candidatesTokenCount?: number;
-    thoughtsTokenCount?: number;
-    totalTokenCount?: number;
-  };
-};
+const GOOGLE_VERTEX_DEFAULT_API_VERSION = "v1";
 
 let toolCallCounter = 0;
 
-function requiresToolCallId(modelId: string): boolean {
-  return modelId.startsWith("claude-") || modelId.startsWith("gpt-oss-");
+function normalizeGoogleTransportRouteApi(
+  api: string | undefined,
+): CanonicalGoogleTransportApi | undefined {
+  switch (api) {
+    case "google-generative-ai":
+    case "openclaw-google-generative-ai-transport":
+      return "google-generative-ai";
+    case "google-vertex":
+      return "google-vertex";
+    default:
+      return undefined;
+  }
 }
 
-function supportsMultimodalFunctionResponse(modelId: string): boolean {
-  const match = normalizeLowercaseStringOrEmpty(modelId).match(/^gemini(?:-live)?-(\d+)/);
-  if (!match) {
-    return true;
-  }
-  return Number.parseInt(match[1] ?? "", 10) >= 3;
+function normalizeGoogleTransportModelRoute(model: GoogleTransportModel): GoogleTransportModel {
+  const api = normalizeGoogleTransportRouteApi(model.api);
+  return api && api !== model.api ? Object.assign({}, model, { api }) : model;
 }
 
-function retainThoughtSignature(existing: string | undefined, incoming: string | undefined) {
-  if (typeof incoming === "string" && incoming.length > 0) {
-    return incoming;
-  }
-  return existing;
+function canonicalGoogleModel(model: GoogleTransportModel): Model<GoogleTransportApi> {
+  return {
+    ...model,
+    input: model.input.filter((type) => type !== "video"),
+  } as Model<GoogleTransportApi>;
+}
+
+function supportsGoogleNativeVideo(model: GoogleTransportModel): boolean {
+  return (
+    model.provider === "google" &&
+    normalizeGoogleTransportRouteApi(model.api) === "google-generative-ai" &&
+    isOfficialGoogleAiStudioBaseUrl(model.baseUrl) &&
+    isGoogleGeminiTextModelId(model.id) &&
+    model.input.includes("video")
+  );
+}
+
+function normalizeGoogleTransportMessageRoutes(messages: Context["messages"]): Context["messages"] {
+  return messages.map((msg) => {
+    if (msg.role !== "assistant") {
+      return msg;
+    }
+    const api = normalizeGoogleTransportRouteApi(msg.api);
+    return api && api !== msg.api ? Object.assign({}, msg, { api }) : msg;
+  });
 }
 
 function mapToolChoice(
@@ -167,14 +169,10 @@ function mapToolChoice(
 }
 
 function mapStopReasonString(reason: string): "stop" | "length" | "error" {
-  switch (reason) {
-    case "STOP":
-      return "stop";
-    case "MAX_TOKENS":
-      return "length";
-    default:
-      return "error";
+  if (reason === "STOP") {
+    return "stop";
   }
+  return reason === "MAX_TOKENS" || reason === "CONTINUATION" ? "length" : "error";
 }
 
 function normalizeToolCallId(id: string): string {
@@ -185,312 +183,121 @@ function resolveGoogleModelPath(modelId: string): string {
   if (modelId.startsWith("models/") || modelId.startsWith("tunedModels/")) {
     return modelId;
   }
-  return `models/${modelId}`;
+  return `models/${stripGoogleProviderPrefix(modelId)}`;
 }
 
-function buildGoogleRequestUrl(model: GoogleTransportModel): string {
-  const baseUrl = normalizeGoogleApiBaseUrl(model.baseUrl);
-  return `${baseUrl}/${resolveGoogleModelPath(model.id)}:streamGenerateContent?alt=sse`;
-}
-
-function resolveThinkingLevel(level: ThinkingLevel, modelId: string): GoogleThinkingLevel {
-  const resolved = resolveGoogleGemini3ThinkingLevel({ modelId, thinkingLevel: level });
-  if (resolved) {
-    return resolved;
+function resolveGoogleVertexProject(options: GoogleTransportOptions | undefined): string {
+  const project =
+    normalizeOptionalString((options as { project?: unknown } | undefined)?.project) ||
+    normalizeOptionalString(process.env.GOOGLE_CLOUD_PROJECT) ||
+    normalizeOptionalString(process.env.GCLOUD_PROJECT);
+  if (!project) {
+    throw new Error(
+      "Vertex AI requires a project ID. Set GOOGLE_CLOUD_PROJECT/GCLOUD_PROJECT or pass project in options.",
+    );
   }
-  throw new Error("Unsupported thinking level");
+  return project;
 }
 
-function resolveExplicitThinkingLevel(
-  level: GoogleThinkingLevel,
-  modelId: string,
-): GoogleThinkingLevel {
-  return (
-    resolveGoogleGemini3ThinkingLevel({
-      modelId,
-      thinkingLevel: level.toLowerCase() as GoogleThinkingInputLevel,
-    }) ?? level
-  );
-}
-
-function getDisabledThinkingConfig(modelId: string): Record<string, unknown> | undefined {
-  const thinkingLevel = resolveGoogleGemini3ThinkingLevel({ modelId, thinkingLevel: "off" });
-  if (thinkingLevel) {
-    return { thinkingLevel };
-  }
-  return normalizeGoogleThinkingConfig(modelId, { thinkingBudget: 0 });
-}
-
-function getGoogleThinkingBudget(
-  modelId: string,
-  effort: ThinkingLevel,
-  customBudgets?: GoogleTransportOptions["thinkingBudgets"],
-): number | undefined {
-  const normalizedEffort = effort === "xhigh" ? "high" : effort;
-  if (customBudgets?.[normalizedEffort] !== undefined) {
-    return customBudgets[normalizedEffort];
-  }
-  if (modelId.includes("2.5-pro")) {
-    return { minimal: 128, low: 2048, medium: 8192, high: 32768 }[normalizedEffort];
-  }
-  if (modelId.includes("2.5-flash")) {
-    return { minimal: 128, low: 2048, medium: 8192, high: 24576 }[normalizedEffort];
-  }
-  return undefined;
-}
-
-function isAdaptiveReasoningLevel(value: unknown): value is "adaptive" {
-  return value === "adaptive";
-}
-
-function resolveGoogleThinkingConfig(
+function resolveGoogleVertexLocation(
   model: GoogleTransportModel,
   options: GoogleTransportOptions | undefined,
-): Record<string, unknown> | undefined {
-  if (!model.reasoning) {
-    return undefined;
+): string {
+  const location =
+    normalizeOptionalString((options as { location?: unknown } | undefined)?.location) ||
+    resolveGoogleVertexBaseUrlLocation(model.baseUrl) ||
+    normalizeOptionalString(process.env.GOOGLE_CLOUD_LOCATION);
+  if (!location) {
+    throw new Error(
+      "Vertex AI requires a location. Set a Vertex model baseUrl, GOOGLE_CLOUD_LOCATION, or pass location in options.",
+    );
   }
-  if (options?.thinking) {
-    if (!options.thinking.enabled) {
-      return getDisabledThinkingConfig(model.id);
-    }
-    const config: Record<string, unknown> = { includeThoughts: true };
-    if (options.thinking.level) {
-      config.thinkingLevel = resolveExplicitThinkingLevel(options.thinking.level, model.id);
-    } else if (typeof options.thinking.budgetTokens === "number") {
-      const thinkingLevel = resolveGoogleGemini3ThinkingLevel({
-        modelId: model.id,
-        thinkingBudget: options.thinking.budgetTokens,
-      });
-      if (thinkingLevel) {
-        config.thinkingLevel = thinkingLevel;
-      } else {
-        config.thinkingBudget = options.thinking.budgetTokens;
-      }
-    }
-    return normalizeGoogleThinkingConfig(model.id, config);
-  }
-  if (!options?.reasoning) {
-    return getDisabledThinkingConfig(model.id);
-  }
-  if (isAdaptiveReasoningLevel(options.reasoning)) {
-    if (isGoogleGemini3ProModel(model.id) || isGoogleGemini3FlashModel(model.id)) {
-      return { includeThoughts: true };
-    }
-    if (isGoogleGemini25ThinkingBudgetModel(model.id)) {
-      return normalizeGoogleThinkingConfig(model.id, {
-        includeThoughts: true,
-        thinkingBudget: -1,
-      });
-    }
-  }
-  if (isGoogleGemini3ProModel(model.id) || isGoogleGemini3FlashModel(model.id)) {
-    return {
-      includeThoughts: true,
-      thinkingLevel: resolveThinkingLevel(options.reasoning, model.id),
-    };
-  }
-  const budget = getGoogleThinkingBudget(model.id, options.reasoning, options.thinkingBudgets);
-  return normalizeGoogleThinkingConfig(model.id, {
-    includeThoughts: true,
-    ...(typeof budget === "number" ? { thinkingBudget: budget } : {}),
-  });
+  return location;
 }
 
-function normalizeGoogleThinkingConfig(
-  modelId: string,
-  thinkingConfig: Record<string, unknown>,
-): Record<string, unknown> | undefined {
-  stripInvalidGoogleThinkingBudget({ thinkingConfig, modelId });
-  return Object.keys(thinkingConfig).length > 0 ? thinkingConfig : undefined;
-}
-
-function convertGoogleMessages(model: GoogleTransportModel, context: Context) {
-  const contents: Array<Record<string, unknown>> = [];
-  const transformedMessages = transformTransportMessages(context.messages, model, (id) =>
-    requiresToolCallId(model.id) ? normalizeToolCallId(id) : id,
-  );
-  for (const msg of transformedMessages) {
-    if (msg.role === "user") {
-      if (typeof msg.content === "string") {
-        contents.push({
-          role: "user",
-          parts: [{ text: sanitizeTransportPayloadText(msg.content) }],
-        });
-        continue;
-      }
-      const parts = msg.content
-        .map((item) =>
-          item.type === "text"
-            ? { text: sanitizeTransportPayloadText(item.text) }
-            : {
-                inlineData: {
-                  mimeType: item.mimeType,
-                  data: item.data,
-                },
-              },
-        )
-        .filter((item) => model.input.includes("image") || !("inlineData" in item));
-      if (parts.length > 0) {
-        contents.push({ role: "user", parts });
-      }
-      continue;
-    }
-
-    if (msg.role === "assistant") {
-      const isSameProviderAndModel = msg.provider === model.provider && msg.model === model.id;
-      const parts: Array<Record<string, unknown>> = [];
-      for (const block of msg.content) {
-        if (block.type === "text") {
-          if (!block.text.trim()) {
-            continue;
-          }
-          parts.push({
-            text: sanitizeTransportPayloadText(block.text),
-            ...(isSameProviderAndModel && block.textSignature
-              ? { thoughtSignature: block.textSignature }
-              : {}),
-          });
-          continue;
-        }
-        if (block.type === "thinking") {
-          if (!block.thinking.trim()) {
-            continue;
-          }
-          if (isSameProviderAndModel) {
-            parts.push({
-              thought: true,
-              text: sanitizeTransportPayloadText(block.thinking),
-              ...(block.thinkingSignature ? { thoughtSignature: block.thinkingSignature } : {}),
-            });
-          } else {
-            parts.push({ text: sanitizeTransportPayloadText(block.thinking) });
-          }
-          continue;
-        }
-        if (block.type === "toolCall") {
-          parts.push({
-            functionCall: {
-              name: block.name,
-              args: coerceTransportToolCallArguments(block.arguments),
-              ...(requiresToolCallId(model.id) ? { id: block.id } : {}),
-            },
-            ...(isSameProviderAndModel && block.thoughtSignature
-              ? { thoughtSignature: block.thoughtSignature }
-              : {}),
-          });
-        }
-      }
-      if (parts.length > 0) {
-        contents.push({ role: "model", parts });
-      }
-      continue;
-    }
-
-    if (msg.role === "toolResult") {
-      const textResult = msg.content
-        .filter(
-          (item): item is Extract<(typeof msg.content)[number], { type: "text" }> =>
-            item.type === "text",
-        )
-        .map((item) => item.text)
-        .join("\n");
-      const imageContent = model.input.includes("image")
-        ? msg.content.filter(
-            (item): item is Extract<(typeof msg.content)[number], { type: "image" }> =>
-              item.type === "image",
-          )
-        : [];
-      const responseValue = textResult
-        ? sanitizeTransportPayloadText(textResult)
-        : imageContent.length > 0
-          ? "(see attached image)"
-          : "";
-      const imageParts = imageContent.map((imageBlock) => ({
-        inlineData: {
-          mimeType: imageBlock.mimeType,
-          data: imageBlock.data,
-        },
-      }));
-      const functionResponse = {
-        functionResponse: {
-          name: msg.toolName,
-          response: msg.isError ? { error: responseValue } : { output: responseValue },
-          ...(supportsMultimodalFunctionResponse(model.id) && imageParts.length > 0
-            ? { parts: imageParts }
-            : {}),
-          ...(requiresToolCallId(model.id) ? { id: msg.toolCallId } : {}),
-        },
-      };
-      const last = contents[contents.length - 1];
-      if (
-        last?.role === "user" &&
-        Array.isArray(last.parts) &&
-        last.parts.some((part) => "functionResponse" in part)
-      ) {
-        (last.parts as Array<Record<string, unknown>>).push(functionResponse);
-      } else {
-        contents.push({ role: "user", parts: [functionResponse] });
-      }
-      if (imageParts.length > 0 && !supportsMultimodalFunctionResponse(model.id)) {
-        contents.push({ role: "user", parts: [{ text: "Tool result image:" }, ...imageParts] });
-      }
+function resolveGoogleVertexBaseOrigin(model: GoogleTransportModel, location: string): string {
+  const configured = normalizeOptionalString(model.baseUrl);
+  if (configured && !configured.includes("{location}")) {
+    try {
+      const url = new URL(configured);
+      url.pathname = "";
+      url.search = "";
+      url.hash = "";
+      return url.toString().replace(/\/$/u, "");
+    } catch {
+      return configured.replace(/\/+$/u, "");
     }
   }
-  return contents;
-}
-
-function convertGoogleTools(tools: NonNullable<Context["tools"]>) {
-  if (tools.length === 0) {
-    return undefined;
+  if (location === "global") {
+    return "https://aiplatform.googleapis.com";
   }
-  return [
-    {
-      functionDeclarations: tools.map((tool) => ({
-        name: tool.name,
-        description: tool.description,
-        parametersJsonSchema: tool.parameters,
-      })),
-    },
-  ];
+  // Multi-region locations (eu, us) use the dedicated .rep.googleapis.com host
+  // with the location embedded in the host, matching @google/genai SDK behavior.
+  // A regional prefix (eu-aiplatform.googleapis.com) returns an HTML 404.
+  if (location === "eu" || location === "us") {
+    return `https://aiplatform.${location}.rep.googleapis.com`;
+  }
+  return `https://${location}-aiplatform.googleapis.com`;
 }
 
 export function buildGoogleGenerativeAiParams(
   model: GoogleTransportModel,
-  context: Context,
+  context: Context | ProviderContext,
   options?: GoogleTransportOptions,
+  videoSlots?: GoogleVideoSlots,
 ): GoogleGenerateContentRequest {
-  const generationConfig: Record<string, unknown> = {};
-  if (typeof options?.temperature === "number") {
-    generationConfig.temperature = options.temperature;
+  const generationConfig: Record<string, unknown> = buildGoogleGenerationConfig(
+    model,
+    options?.thinking ?? buildGoogleSimpleThinking(canonicalGoogleModel(model), options),
+    options?.maxTokens,
+  );
+  for (const key of ["temperature", "topP", "seed"] as const) {
+    if (typeof options?.[key] === "number") {
+      generationConfig[key] = options[key];
+    }
   }
-  if (typeof options?.maxTokens === "number") {
-    generationConfig.maxOutputTokens = options.maxTokens;
-  }
-  const thinkingConfig = resolveGoogleThinkingConfig(model, options);
-  if (thinkingConfig) {
-    generationConfig.thinkingConfig = thinkingConfig;
+  if (options?.stop !== undefined && options.stop.length > 0) {
+    generationConfig.stopSequences = options.stop;
   }
 
-  const params: GoogleGenerateContentRequest = {
-    contents: convertGoogleMessages(model, context),
-  };
-  if (typeof options?.cachedContent === "string" && options.cachedContent.trim()) {
-    params.cachedContent = options.cachedContent.trim();
+  const routeModel = normalizeGoogleTransportModelRoute(model);
+  const contents = projectGoogleMessages({
+    model: routeModel,
+    messages: transformTransportMessages(
+      normalizeGoogleTransportMessageRoutes(context.messages as Context["messages"]),
+      canonicalGoogleModel(routeModel),
+      (id) => (requiresGoogleToolCallId(model.id) ? normalizeToolCallId(id) : id),
+      // Projection replays only same-route signatures; keep them through route aliases.
+      { preserveCrossModelToolCallThoughtSignature: true },
+    ) as ProviderContext["messages"],
+    tools: context.tools,
+    replay: "managed",
+    // Every Gemini API model accepts the skip sentinel; Gemini 3+ requires it. Gating
+    // on the model id breaks when Google serves an id with a newer model.
+    requiresToolCallSignature: true,
+    videoPart: (video) =>
+      createGoogleVideoPlaceholder(video, videoSlots, { text: GOOGLE_VIDEO_SLOT_OMISSION }),
+  });
+  const params: GoogleGenerateContentRequest = { contents };
+  const cachedContent =
+    typeof options?.cachedContent === "string" ? options.cachedContent.trim() : "";
+  if (cachedContent) {
+    params.cachedContent = cachedContent;
   }
   if (Object.keys(generationConfig).length > 0) {
     params.generationConfig = generationConfig;
   }
-  if (context.systemPrompt) {
+  if (!cachedContent && context.systemPrompt) {
+    const prompt = prepareSystemPrompt(context.systemPrompt, context.preparedSystemPrompt);
+    const relocation = prompt.relocation;
+    if (relocation) {
+      contents.unshift({ role: "user", parts: [{ text: relocation.relocatable }] });
+    }
     params.systemInstruction = {
-      parts: [
-        {
-          text: sanitizeTransportPayloadText(stripSystemPromptCacheBoundary(context.systemPrompt)),
-        },
-      ],
+      parts: [{ text: relocation?.remainingPrompt ?? prompt.instructions }],
     };
   }
-  if (context.tools?.length) {
+  if (!cachedContent && context.tools?.length) {
     params.tools = convertGoogleTools(context.tools);
     const toolChoice = mapToolChoice(options?.toolChoice);
     if (toolChoice) {
@@ -502,276 +309,452 @@ export function buildGoogleGenerativeAiParams(
   return params;
 }
 
-function buildGoogleHeaders(
-  model: GoogleTransportModel,
-  apiKey: string | undefined,
-  optionHeaders: Record<string, string> | undefined,
-): Record<string, string> {
-  const authHeaders = apiKey ? parseGeminiAuth(apiKey).headers : undefined;
-  return (
-    mergeTransportHeaders(
-      {
-        accept: "text/event-stream",
-      },
-      authHeaders,
-      model.headers,
-      optionHeaders,
-    ) ?? {
-      accept: "text/event-stream",
-    }
-  );
+function resolveGoogleGemini3FirstResponseRetryMs(): number {
+  const raw = process.env[GOOGLE_GEMINI3_FIRST_RESPONSE_RETRY_ENV];
+  return parseStrictNonNegativeInteger(raw) ?? GOOGLE_GEMINI3_FIRST_RESPONSE_RETRY_DEFAULT_MS;
 }
 
-async function* parseGoogleSseChunks(
-  response: Response,
-  signal?: AbortSignal,
-): AsyncGenerator<GoogleSseChunk> {
-  if (!response.body) {
-    throw new Error("No response body");
+function buildGoogleGemini3FirstResponseRetryParams(params: {
+  model: GoogleTransportModel;
+  request: GoogleGenerateContentRequest;
+}): GoogleGenerateContentRequest | undefined {
+  const thinkingLevel = resolveGoogleGemini3ThinkingLevel({
+    modelId: params.model.id,
+    thinkingLevel: "off",
+  });
+  if (!thinkingLevel) {
+    return undefined;
   }
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  const abortHandler = () => {
-    void reader.cancel().catch(() => undefined);
+  const generationConfig = params.request.generationConfig;
+  const thinkingConfig = {
+    ...(generationConfig?.thinkingConfig as Record<string, unknown> | undefined),
   };
-  signal?.addEventListener("abort", abortHandler);
+
+  // Gemini 3 defaults to dynamic high thinking when the request omits an
+  // explicit level. On a zero-output stall, retry with the smallest supported
+  // native level and suppress thought streaming so the recovery call prioritizes
+  // producing a visible first token.
+  delete thinkingConfig.thinkingBudget;
+  delete thinkingConfig.includeThoughts;
+  thinkingConfig.thinkingLevel = thinkingLevel;
+  return {
+    ...params.request,
+    generationConfig: { ...generationConfig, thinkingConfig },
+  };
+}
+
+function createChildSignal(parent: AbortSignal | undefined, timeoutMs: number) {
+  const controller = new AbortController();
+  const signal = parent ? AbortSignal.any([parent, controller.signal]) : controller.signal;
+  let timedOut = false;
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  if (!signal.aborted && timeoutMs > 0) {
+    timeout = setTimeout(() => {
+      timedOut = true;
+      timeout = undefined;
+      controller.abort(new Error("Google Gemini first response retry deadline reached"));
+    }, timeoutMs);
+    timeout.unref?.();
+  }
+  const clearDeadline = () => {
+    clearTimeout(timeout);
+    timeout = undefined;
+  };
+  return {
+    signal,
+    timedOut: () => timedOut,
+    clearDeadline,
+  };
+}
+
+async function openGoogleSseAttempt(params: GoogleSseAttemptParams): Promise<GoogleSseAttempt> {
+  const attemptSignal =
+    params.firstResponseTimeoutMs > 0
+      ? createChildSignal(params.parentSignal, params.firstResponseTimeoutMs)
+      : undefined;
+  const signal = attemptSignal?.signal ?? params.parentSignal;
   try {
-    while (true) {
-      if (signal?.aborted) {
-        throw new Error("Request was aborted");
-      }
-      const { done, value } = await reader.read();
-      if (done) {
+    const wireJson = serializeGoogleRequest(params.request, params.videoSlots);
+    const body = params.finalJson ? await params.finalJson(wireJson) : wireJson;
+    if (typeof body !== "string") {
+      assertGoogleRequestSize(body.byteLength);
+    }
+    signal?.throwIfAborted();
+    const response = await params.guardedFetch(params.url, {
+      method: "POST",
+      headers: params.headers,
+      body,
+      signal,
+    });
+    // Response hooks share the first-response deadline. A stalled hook must cancel
+    // the unread body and enter the same Gemini fallback as a stalled fetch or body.
+    await notifyProviderHttpResponse({
+      options: params.options,
+      response,
+      model: canonicalGoogleModel(params.model),
+      signal,
+    });
+    if (!response.ok) {
+      attemptSignal?.clearDeadline();
+      throw await createProviderHttpError(response, params.errorPrefix);
+    }
+    if (
+      params.requireEof &&
+      response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() !==
+        "text/event-stream"
+    ) {
+      await response.body?.cancel();
+      throw new Error("Google continuation requires the native SSE response format");
+    }
+    const chunks = parseGoogleSseChunks(response, signal, params.requireEof);
+    const prefetched: GoogleSseChunk[] = [];
+    for (;;) {
+      // Opening owns first-frame errors, including when no retry timer is active.
+      const first = await chunks.next();
+      if (first.done) {
         break;
       }
-      buffer += decoder.decode(value, { stream: true }).replace(/\r/g, "");
-      let boundary = buffer.indexOf("\n\n");
-      while (boundary >= 0) {
-        const rawEvent = buffer.slice(0, boundary);
-        buffer = buffer.slice(boundary + 2);
-        boundary = buffer.indexOf("\n\n");
-        const data = rawEvent
-          .split("\n")
-          .filter((line) => line.startsWith("data:"))
-          .map((line) => line.slice(5).trim())
-          .join("\n");
-        if (!data || data === "[DONE]") {
-          continue;
-        }
-        yield JSON.parse(data) as GoogleSseChunk;
+      prefetched.push(first.value);
+      if (!attemptSignal || hasGoogleFirstResponseActivity(first.value)) {
+        break;
       }
     }
-  } finally {
-    signal?.removeEventListener("abort", abortHandler);
+    attemptSignal?.clearDeadline();
+    return {
+      type: "ready",
+      chunks: (async function* () {
+        try {
+          yield* prefetched;
+          yield* chunks;
+        } finally {
+          // A blocked prefetched prompt can end consumption before delegation begins.
+          await chunks.return(undefined);
+        }
+      })(),
+    };
+  } catch (error) {
+    attemptSignal?.clearDeadline();
+    if (attemptSignal?.timedOut() && !params.parentSignal?.aborted) {
+      return { type: "timeout" };
+    }
+    throw error;
   }
 }
 
-function updateUsage(
-  output: MutableAssistantOutput,
-  model: GoogleTransportModel,
-  chunk: GoogleSseChunk,
-) {
-  const usage = chunk.usageMetadata;
-  if (!usage) {
-    return;
-  }
-  const promptTokens = usage.promptTokenCount || 0;
-  const cacheRead = usage.cachedContentTokenCount || 0;
-  output.usage = {
-    input: Math.max(0, promptTokens - cacheRead),
-    output: (usage.candidatesTokenCount || 0) + (usage.thoughtsTokenCount || 0),
-    cacheRead,
-    cacheWrite: 0,
-    totalTokens: usage.totalTokenCount || 0,
-    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-  };
-  calculateCost(model, output.usage);
-}
-
-function pushTextBlockEnd(
-  stream: WritableTransportStream,
-  output: MutableAssistantOutput,
-  blockIndex: number,
-) {
-  const block = output.content[blockIndex];
-  if (!block) {
-    return;
-  }
-  if (block.type === "thinking") {
-    stream.push({
-      type: "thinking_end",
-      contentIndex: blockIndex,
-      content: block.thinking,
-      partial: output as never,
-    });
-    return;
-  }
-  if (block.type === "text") {
-    stream.push({
-      type: "text_end",
-      contentIndex: blockIndex,
-      content: block.text,
-      partial: output as never,
-    });
-  }
-}
-
-export function createGoogleGenerativeAiTransportStreamFn(): StreamFn {
+function createGoogleTransportStreamFn(kind: CanonicalGoogleTransportApi): StreamFn {
   return (rawModel, context, rawOptions) => {
     const model = rawModel as GoogleTransportModel;
+    const canonicalModel = canonicalGoogleModel(model);
     const options = rawOptions as GoogleTransportOptions | undefined;
     const { eventStream, stream } = createWritableTransportEventStream();
     void (async () => {
-      const output: MutableAssistantOutput = {
-        role: "assistant",
+      const output = buildAssistantMessage({
+        model: { api: kind, provider: model.provider, id: model.id },
         content: [],
-        api: "google-generative-ai",
-        provider: model.provider,
-        model: model.id,
         usage: createEmptyTransportUsage(),
         stopReason: "stop",
-        timestamp: Date.now(),
-      };
+      });
       try {
-        const apiKey = options?.apiKey ?? getEnvApiKey(model.provider) ?? undefined;
-        const guardedFetch = buildGuardedModelFetch(model);
-        let params = buildGoogleGenerativeAiParams(model, context, options);
-        const nextParams = await options?.onPayload?.(params, model);
-        if (nextParams !== undefined) {
-          params = nextParams as GoogleGenerateContentRequest;
+        const apiKey = options?.apiKey ?? getEnvApiKey(model.provider);
+        const clawRouterRequestUrl =
+          kind === "google-generative-ai" && model.provider === "clawrouter"
+            ? `${normalizeGoogleApiBaseUrl(model.baseUrl)}/${resolveGoogleModelPath(model.id)}:streamGenerateContent?alt=sse`
+            : undefined;
+        const routedContinuation =
+          clawRouterRequestUrl !== undefined &&
+          new URL(clawRouterRequestUrl).pathname.includes("/v1/native/google-gemini/");
+        let continuation: ReturnType<typeof prepareGoogleContinuation> | undefined;
+        let continuationHeaders: Record<string, string> | undefined;
+        const providerContext = supportsGoogleNativeVideo(model)
+          ? await resolveProviderContext(context, options)
+          : context;
+        const videoSlots: GoogleVideoSlots = new Map();
+        let params = buildGoogleGenerativeAiParams(model, providerContext, options, videoSlots);
+        const finalJson = prepareFinalModelRequestJson(
+          options,
+          routedContinuation
+            ? (payload) => {
+                const finalized = finalizeGoogleContinuationRequest(payload, {
+                  model: canonicalModel,
+                  url: clawRouterRequestUrl,
+                  headers: continuationHeaders,
+                  options,
+                });
+                continuation = finalized.continuation;
+                return finalized.request;
+              }
+            : undefined,
+        );
+        const nextParams = await applyProviderPayloadHook(options, params, canonicalModel);
+        params = nextParams as GoogleGenerateContentRequest;
+        const trustedVideoSlots: Record<string, unknown>[] = [];
+        materializeGoogleVideoSlots(
+          params,
+          videoSlots,
+          (slot, video) => {
+            if (!GOOGLE_NATIVE_VIDEO_MIME.has(video.mimeType)) {
+              replaceGooglePartWithText(slot, GOOGLE_VIDEO_MIME_OMISSION);
+              return;
+            }
+            slot.inlineData = { mimeType: video.mimeType, data: video.data };
+            trustedVideoSlots.push(slot);
+          },
+          (part) => {
+            const inlineData = isRecord(part.inlineData) ? part.inlineData : undefined;
+            if (normalizeLowercaseStringOrEmpty(inlineData?.mimeType).startsWith("video/")) {
+              replaceGooglePartWithText(part, GOOGLE_VIDEO_SLOT_OMISSION);
+            }
+          },
+        );
+        let requestUrl: string;
+        if (kind === "google-vertex") {
+          const project = encodeURIComponent(resolveGoogleVertexProject(options));
+          const location = encodeURIComponent(resolveGoogleVertexLocation(model, options));
+          // Mirror resolveGoogleModelPath: strip the google/ provider prefix so a
+          // provider-qualified id does not become an invalid models/google%2F... path.
+          const modelId = encodeURIComponent(stripGoogleProviderPrefix(model.id));
+          const origin = resolveGoogleVertexBaseOrigin(model, decodeURIComponent(location));
+          requestUrl = `${origin}/${GOOGLE_VERTEX_DEFAULT_API_VERSION}/projects/${project}/locations/${location}/publishers/google/models/${modelId}:streamGenerateContent?alt=sse`;
+        } else {
+          requestUrl =
+            clawRouterRequestUrl ??
+            `${normalizeGoogleApiBaseUrl(model.baseUrl)}/${resolveGoogleModelPath(model.id)}:streamGenerateContent?alt=sse`;
         }
-        const response = await guardedFetch(buildGoogleRequestUrl(model), {
-          method: "POST",
-          headers: buildGoogleHeaders(model, apiKey, options?.headers),
-          body: JSON.stringify(params),
+        const fetchImpl = (options as { fetch?: typeof fetch } | undefined)?.fetch;
+        // Continuation receipts require every terminal error to survive through HTTP EOF.
+        const guardedFetch = routedContinuation
+          ? buildGuardedModelFetch(canonicalModel, undefined, { sanitizeSse: false })
+          : buildGuardedModelFetch(canonicalModel);
+        if (options?.googleContinuation && !routedContinuation) {
+          throw new Error("Google continuation requires the original ClawRouter native route");
+        }
+        const openSse = async (apiKeyForRequest: string | undefined) => {
+          const optionHeaders = options?.headers;
+          let requestHeaders: ModelRequestHeaders;
+          if (kind === "google-vertex") {
+            const authHeaders = isGoogleVertexCredentialsMarker(apiKeyForRequest)
+              ? await resolveGoogleVertexAuthorizedUserHeaders(fetchImpl)
+              : { "x-goog-api-key": apiKeyForRequest };
+            requestHeaders = mergeTransportHeaders(
+              {
+                "Content-Type": "application/json",
+                accept: "text/event-stream",
+              },
+              authHeaders,
+              model.headers,
+              optionHeaders,
+            ) ?? {
+              "Content-Type": "application/json",
+              accept: "text/event-stream",
+            };
+          } else {
+            const authHeaders = apiKeyForRequest
+              ? parseGeminiAuth(apiKeyForRequest).headers
+              : undefined;
+            requestHeaders = resolveProviderRequestHeaders({
+              provider: model.provider,
+              api: normalizeGoogleTransportRouteApi(model.api),
+              baseUrl: model.baseUrl,
+              capability: "llm",
+              transport: "stream",
+              defaultHeaders: mergeTransportHeaders(
+                {
+                  "Content-Type": "application/json",
+                  accept: "text/event-stream",
+                },
+                authHeaders,
+                model.headers,
+              ),
+              callerHeaders: optionHeaders,
+              precedence: "caller-wins",
+            }) ?? {
+              "Content-Type": "application/json",
+              accept: "text/event-stream",
+            };
+          }
+          const request = params;
+          const headers = omitNullRequestHeaders(requestHeaders) ?? {};
+          if (routedContinuation) {
+            if ("continuationToken" in request || "continuation_token" in request) {
+              throw new Error("Google continuation requires a completed response receipt");
+            }
+            continuationHeaders = headers;
+          }
+          const requestContext = {
+            model,
+            options,
+            guardedFetch,
+            url: requestUrl,
+            headers,
+            request,
+            videoSlots: trustedVideoSlots,
+            finalJson,
+            requireEof: routedContinuation,
+          };
+          const errorPrefix =
+            kind === "google-vertex"
+              ? "Google Vertex AI API error"
+              : "Google Generative AI API error";
+          const retryMs =
+            kind === "google-generative-ai" &&
+            isOfficialGoogleAiStudioBaseUrl(model.baseUrl) &&
+            (isGoogleGemini3ProModel(model.id) || isGoogleGemini3FlashModel(model.id))
+              ? resolveGoogleGemini3FirstResponseRetryMs()
+              : 0;
+          const firstAttempt = await openGoogleSseAttempt({
+            ...requestContext,
+            parentSignal: options?.signal,
+            firstResponseTimeoutMs: retryMs,
+            errorPrefix,
+          });
+          if (firstAttempt.type === "ready") {
+            return firstAttempt;
+          }
+
+          // The first serialization owns video shedding. Clone only after it times out
+          // so the retry inherits those exact omissions instead of restoring stale bytes.
+          const retryRequest = buildGoogleGemini3FirstResponseRetryParams({ model, request })!;
+          const retryAttempt = await openGoogleSseAttempt({
+            ...requestContext,
+            request: retryRequest,
+            parentSignal: options?.signal,
+            firstResponseTimeoutMs: 0,
+            errorPrefix,
+          });
+          if (retryAttempt.type === "timeout") {
+            throw new Error("Google Gemini first response retry timed out unexpectedly");
+          }
+          return retryAttempt;
+        };
+        const apiKeys =
+          kind === "google-generative-ai"
+            ? collectGoogleTransportApiKeys(model, options, apiKey)
+            : [];
+        const sse =
+          apiKeys.length > 0
+            ? await executeWithApiKeyRotation({
+                provider: model.provider,
+                apiKeys,
+                transientRetry: providerOperationRetryConfig("read"),
+                execute: openSse,
+              })
+            : await openSse(apiKey);
+        await consumeGoogleGenerateContentStream({
+          chunks: continuation ? continuation.observe(sse.chunks, output) : sse.chunks,
+          model: canonicalModel,
+          output,
+          tools: providerContext.tools,
+          stream,
           signal: options?.signal,
+          nextToolCallId: (name) => `${name || "tool"}_${Date.now()}_${++toolCallCounter}`,
+          // Managed SSE has always accumulated text deltas; the SDK preserves signed Parts.
+          profile: "managed",
+          normalizeModelId: (id) =>
+            resolveGoogleModelPath(id.replace(GOOGLE_VERTEX_MODEL_RESOURCE_PREFIX, "")),
+          resolveStopReason: mapStopReasonString,
         });
-        if (!response.ok) {
-          throw await createProviderHttpError(response, "Google Generative AI API error");
+      } catch (error) {
+        delete output.providerReplay;
+        failTransportStream({ stream, output, signal: options?.signal, error });
+      }
+    })();
+    return eventStream;
+  };
+}
+
+export function createGoogleGenerativeAiTransportStreamFn(): StreamFn {
+  return createGoogleTransportStreamFn("google-generative-ai");
+}
+
+export function createGoogleVertexTransportStreamFn(): StreamFn {
+  return createGoogleTransportStreamFn("google-vertex");
+}
+
+export function createGoogleInteractionsTransportStreamFn(): StreamFn {
+  return (model, context, options) => {
+    const { eventStream, stream } = createWritableTransportEventStream();
+    void (async () => {
+      const output = buildAssistantMessage({
+        model,
+        content: [],
+        usage: createEmptyTransportUsage(),
+        stopReason: "stop",
+      });
+      try {
+        const provider = getApiProvider("google-interactions");
+        if (!provider) {
+          throw new Error("Google Interactions transport is unavailable");
         }
-        stream.push({ type: "start", partial: output as never });
-        let currentBlockIndex = -1;
-        for await (const chunk of parseGoogleSseChunks(response, options?.signal)) {
-          output.responseId ||= chunk.responseId;
-          updateUsage(output, model, chunk);
-          const candidate = chunk.candidates?.[0];
-          if (candidate?.content?.parts) {
-            for (const part of candidate.content.parts) {
-              if (typeof part.text === "string") {
-                const isThinking = part.thought === true;
-                const currentBlock = output.content[currentBlockIndex];
-                if (
-                  currentBlockIndex < 0 ||
-                  !currentBlock ||
-                  (isThinking && currentBlock.type !== "thinking") ||
-                  (!isThinking && currentBlock.type !== "text")
-                ) {
-                  if (currentBlockIndex >= 0) {
-                    pushTextBlockEnd(stream, output, currentBlockIndex);
+        const apiKey = options?.apiKey ?? getEnvApiKey(model.provider);
+        const openStream = async (requestApiKey: string | undefined) => {
+          // Google plan tokens use the per-user-quota endpoint; other providers retain
+          // their existing bearer-header translation.
+          const bearer = requestApiKey
+            ? parseGeminiAuth(requestApiKey).headers.Authorization
+            : undefined;
+          const perUserQuota = model.provider === "google" && bearer !== undefined;
+          const source = provider.streamSimple(model, context, {
+            ...options,
+            apiKey:
+              model.provider === "google" && bearer
+                ? bearer.slice("Bearer ".length)
+                : requestApiKey,
+            ...(perUserQuota
+              ? { perUserQuota }
+              : bearer
+                ? {
+                    headers: { Authorization: bearer, "x-goog-api-key": null, ...options?.headers },
                   }
-                  if (isThinking) {
-                    output.content.push({ type: "thinking", thinking: "" });
-                    currentBlockIndex = output.content.length - 1;
-                    stream.push({
-                      type: "thinking_start",
-                      contentIndex: currentBlockIndex,
-                      partial: output as never,
-                    });
-                  } else {
-                    output.content.push({ type: "text", text: "" });
-                    currentBlockIndex = output.content.length - 1;
-                    stream.push({
-                      type: "text_start",
-                      contentIndex: currentBlockIndex,
-                      partial: output as never,
-                    });
-                  }
-                }
-                const activeBlock = output.content[currentBlockIndex];
-                if (activeBlock?.type === "thinking") {
-                  activeBlock.thinking += part.text;
-                  activeBlock.thinkingSignature = retainThoughtSignature(
-                    activeBlock.thinkingSignature,
-                    part.thoughtSignature,
-                  );
-                  stream.push({
-                    type: "thinking_delta",
-                    contentIndex: currentBlockIndex,
-                    delta: part.text,
-                    partial: output as never,
-                  });
-                } else if (activeBlock?.type === "text") {
-                  activeBlock.text += part.text;
-                  activeBlock.textSignature = retainThoughtSignature(
-                    activeBlock.textSignature,
-                    part.thoughtSignature,
-                  );
-                  stream.push({
-                    type: "text_delta",
-                    contentIndex: currentBlockIndex,
-                    delta: part.text,
-                    partial: output as never,
-                  });
-                }
-              }
-              if (part.functionCall) {
-                if (currentBlockIndex >= 0) {
-                  pushTextBlockEnd(stream, output, currentBlockIndex);
-                  currentBlockIndex = -1;
-                }
-                const providedId = part.functionCall.id;
-                const isDuplicate = output.content.some(
-                  (block) => block.type === "toolCall" && block.id === providedId,
-                );
-                const toolCallId =
-                  providedId && !isDuplicate
-                    ? providedId
-                    : `${part.functionCall.name || "tool"}_${Date.now()}_${++toolCallCounter}`;
-                const toolCall: GoogleTransportContentBlock = {
-                  type: "toolCall",
-                  id: toolCallId,
-                  name: part.functionCall.name || "",
-                  arguments: part.functionCall.args ?? {},
-                  thoughtSignature: part.thoughtSignature,
-                };
-                output.content.push(toolCall);
-                const blockIndex = output.content.length - 1;
-                stream.push({
-                  type: "toolcall_start",
-                  contentIndex: blockIndex,
-                  partial: output as never,
-                });
-                stream.push({
-                  type: "toolcall_delta",
-                  contentIndex: blockIndex,
-                  delta: JSON.stringify(toolCall.arguments),
-                  partial: output as never,
-                });
-                stream.push({
-                  type: "toolcall_end",
-                  contentIndex: blockIndex,
-                  toolCall,
-                  partial: output as never,
-                });
+                : {}),
+          });
+          const iterator = source[Symbol.asyncIterator]();
+          // The adapter emits start only after the guarded HTTP request succeeds.
+          // Retry opening failures, never an error after streaming has started.
+          const first = await iterator.next();
+          if (!first.done && first.value.type === "error" && perUserQuota) {
+            const planAuthError = readGooglePlanAuthError(first.value.error.errorMessage ?? "");
+            if (planAuthError) {
+              first.value.error.errorCode =
+                planAuthError === "scope-missing"
+                  ? "google_plan_scope_missing"
+                  : "google_plan_client_disabled";
+              if (planAuthError === "scope-missing") {
+                const { requestGooglePlanReconsent } = await import("./plan-oauth.js");
+                await requestGooglePlanReconsent();
               }
             }
           }
-          if (typeof candidate?.finishReason === "string") {
-            output.stopReason = mapStopReasonString(candidate.finishReason);
-            if (output.content.some((block) => block.type === "toolCall")) {
-              output.stopReason = "toolUse";
-            }
+          if (!first.done && first.value.type === "error" && !perUserQuota) {
+            await iterator.return?.();
+            throw new Error(first.value.error.errorMessage ?? "Google Interactions request failed");
           }
+          return { first, iterator };
+        };
+        const apiKeys = collectGoogleTransportApiKeys(model, options, apiKey);
+        const opened =
+          apiKeys.length > 0
+            ? await executeWithApiKeyRotation({
+                provider: model.provider,
+                apiKeys,
+                transientRetry: providerOperationRetryConfig("read"),
+                execute: openStream,
+              })
+            : await openStream(apiKey);
+        if (!opened.first.done) {
+          stream.push(opened.first.value);
         }
-        if (currentBlockIndex >= 0) {
-          pushTextBlockEnd(stream, output, currentBlockIndex);
+        for (;;) {
+          const next = await opened.iterator.next();
+          if (next.done) {
+            break;
+          }
+          stream.push(next.value);
         }
-        finalizeTransportStream({ stream, output, signal: options?.signal });
+        stream.end();
       } catch (error) {
         failTransportStream({ stream, output, signal: options?.signal, error });
       }
     })();
-    return eventStream as unknown as ReturnType<StreamFn>;
+    return eventStream;
   };
 }

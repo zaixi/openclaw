@@ -1,67 +1,83 @@
 import fs from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
+import { expectNoReaddirSyncDuring } from "../../../test-utils/fs-scan-assertions.js";
+import { listGitTrackedFiles, toRepoRelativePath } from "../../../test-utils/repo-files.js";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "../../../..");
 const SRC_ROOT = path.join(REPO_ROOT, "src");
-const DOCTOR_ROOT = path.join(SRC_ROOT, "commands", "doctor");
-const LEGACY_REPAIR_FLAG = "migrateLegacyConfig";
-const LEGACY_MIGRATION_MODULE = "legacy-config-migrate";
-const LEGACY_REPAIR_FLAG_BYTES = Buffer.from(LEGACY_REPAIR_FLAG);
-const LEGACY_MIGRATION_MODULE_BYTES = Buffer.from(LEGACY_MIGRATION_MODULE);
-const LEGACY_REPAIR_FLAG_RE = /migrateLegacyConfig\s*:\s*true/;
-const LEGACY_MIGRATION_MODULE_RE =
-  /legacy-config-migrate(?:\.js)?|legacy-config-migrations(?:\.[\w-]+)?(?:\.js)?/;
+const COMMANDS_ROOT = path.join(SRC_ROOT, "commands");
+const DOCTOR_ROOT = path.join(COMMANDS_ROOT, "doctor");
+const ownershipRules = [
+  [
+    "migrateLegacyConfig",
+    /migrateLegacyConfig\s*:\s*true/,
+    "migrateLegacyConfig:true outside doctor",
+  ],
+  [
+    "legacy-config-migrate",
+    /legacy-config-migrate(?:\.js)?|legacy-config-migrations(?:\.[\w-]+)?(?:\.js)?/,
+    "doctor legacy migration module referenced outside doctor",
+  ],
+] as const;
 
-function collectSourceFiles(dir: string, acc: string[] = []): string[] {
-  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-    if (entry.name === "dist" || entry.name === "node_modules") {
-      continue;
-    }
-    const fullPath = path.join(dir, entry.name);
-    if (entry.isDirectory()) {
-      if (fullPath === DOCTOR_ROOT) {
-        continue;
-      }
-      collectSourceFiles(fullPath, acc);
-      continue;
-    }
-    if (!entry.isFile() || !entry.name.endsWith(".ts") || entry.name.endsWith(".test.ts")) {
-      continue;
-    }
-    acc.push(fullPath);
+function collectSourceFiles(dir: string): string[] {
+  const relativeRoot = toRepoRelativePath(REPO_ROOT, dir);
+  const files = listGitTrackedFiles({ repoRoot: REPO_ROOT, pathspecs: relativeRoot });
+  if (!files) {
+    throw new Error("Cannot verify Doctor ownership without the tracked source inventory.");
   }
-  return acc;
+  return files
+    .map((file) => path.join(REPO_ROOT, file))
+    .filter(isOwnedSourceFile)
+    .toSorted();
+}
+
+function isOwnedSourceFile(file: string): boolean {
+  return file.endsWith(".ts") && !file.endsWith(".test.ts") && !isDoctorSourceFile(file);
+}
+
+function isDoctorSourceFile(file: string): boolean {
+  if (path.dirname(file) === COMMANDS_ROOT && /^doctor[.-]/.test(path.basename(file))) {
+    return true;
+  }
+  const relativePath = path.relative(DOCTOR_ROOT, file);
+  return relativePath === "" || (!relativePath.startsWith("..") && !path.isAbsolute(relativePath));
 }
 
 function collectViolations(files: string[]): string[] {
-  const violations: string[] = [];
-  for (const file of files) {
-    const rel = path.relative(REPO_ROOT, file).replaceAll(path.sep, "/");
+  return files.flatMap((file) => {
+    const rel = toRepoRelativePath(REPO_ROOT, file);
     const sourceBytes = fs.readFileSync(file);
-    const hasRepairFlag = sourceBytes.includes(LEGACY_REPAIR_FLAG_BYTES);
-    const hasMigrationModule = sourceBytes.includes(LEGACY_MIGRATION_MODULE_BYTES);
-    if (!hasRepairFlag && !hasMigrationModule) {
-      continue;
-    }
-    const source = sourceBytes.toString("utf8");
-
-    if (hasRepairFlag && LEGACY_REPAIR_FLAG_RE.test(source)) {
-      violations.push(`${rel}: migrateLegacyConfig:true outside doctor`);
-    }
-
-    if (hasMigrationModule && LEGACY_MIGRATION_MODULE_RE.test(source)) {
-      violations.push(`${rel}: doctor legacy migration module referenced outside doctor`);
-    }
-  }
-  return violations;
+    return ownershipRules.flatMap(([needle, pattern, message]) =>
+      sourceBytes.includes(needle) && pattern.test(sourceBytes.toString("utf8"))
+        ? [`${rel}: ${message}`]
+        : [],
+    );
+  });
 }
 
 describe("legacy config write ownership", () => {
+  it("recognizes Doctor command modules without exempting neighboring source", () => {
+    expect(isOwnedSourceFile(path.join(COMMANDS_ROOT, "doctor-heartbeat-retirement.ts"))).toBe(
+      false,
+    );
+    expect(isOwnedSourceFile(path.join(COMMANDS_ROOT, "status.ts"))).toBe(true);
+    expect(isOwnedSourceFile(path.join(COMMANDS_ROOT, "doctor-adapter", "runtime.ts"))).toBe(true);
+    expect(isOwnedSourceFile(path.join(SRC_ROOT, "infra", "doctor-adapter.ts"))).toBe(true);
+  });
+
+  it("lists ownership scan files without scanning source directories in-process", () => {
+    expectNoReaddirSyncDuring(() => {
+      const files = collectSourceFiles(SRC_ROOT);
+
+      expect(files.length).toBeGreaterThan(0);
+      expect(files.every(isOwnedSourceFile)).toBe(true);
+    });
+  });
+
   it("keeps legacy config repair flags and migration modules under doctor", () => {
     const files = collectSourceFiles(SRC_ROOT);
-    const violations = collectViolations(files);
-
-    expect(violations).toEqual([]);
+    expect(collectViolations(files)).toStrictEqual([]);
   });
 });

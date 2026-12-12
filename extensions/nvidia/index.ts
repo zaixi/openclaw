@@ -1,5 +1,7 @@
 import { defineSingleProviderPluginEntry } from "openclaw/plugin-sdk/provider-entry";
-import { buildNvidiaProvider } from "./provider-catalog.js";
+import { applyNvidiaConnectionConfig, NVIDIA_DEFAULT_MODEL_REF } from "./onboard.js";
+import manifest from "./openclaw.plugin.json" with { type: "json" };
+import { buildLiveNvidiaProvider, buildNvidiaProvider } from "./provider-catalog.js";
 
 const PROVIDER_ID = "nvidia";
 
@@ -7,30 +9,38 @@ export default defineSingleProviderPluginEntry({
   id: PROVIDER_ID,
   name: "NVIDIA Provider",
   description: "Bundled NVIDIA provider plugin",
+  manifest,
   provider: {
     label: "NVIDIA",
     docsPath: "/providers/nvidia",
-    envVars: ["NVIDIA_API_KEY"],
-    auth: [
-      {
+    preserveLiteralProviderPrefix: true,
+    manifestAuth: {
+      defaultModel: NVIDIA_DEFAULT_MODEL_REF,
+      applyConfig: applyNvidiaConnectionConfig,
+    },
+    catalog: {
+      discoveryMode: "strict",
+      buildProvider: buildLiveNvidiaProvider,
+      buildStaticProvider: buildNvidiaProvider,
+    },
+    wizard: {
+      setup: {
+        choiceId: "nvidia-api-key",
+        choiceLabel: "NVIDIA API key",
+        groupId: "nvidia",
+        groupLabel: "NVIDIA",
+        groupHint: "Direct API key",
         methodId: "api-key",
-        label: "NVIDIA API key",
-        hint: "API key",
-        optionKey: "nvidiaApiKey",
-        flagName: "--nvidia-api-key",
-        envVar: "NVIDIA_API_KEY",
-        promptMessage: "Enter NVIDIA API key",
-        wizard: {
-          choiceId: "nvidia-api-key",
-          choiceLabel: "NVIDIA API key",
-          groupId: "nvidia",
-          groupLabel: "NVIDIA",
-          groupHint: "API key",
+        modelSelection: {
+          promptWhenAuthChoiceProvided: true,
+          allowKeepCurrent: false,
         },
       },
-    ],
-    catalog: {
-      buildProvider: buildNvidiaProvider,
+      modelPicker: {
+        label: "NVIDIA (custom)",
+        hint: "Use NVIDIA-hosted open models",
+        methodId: "api-key",
+      },
     },
   },
 });

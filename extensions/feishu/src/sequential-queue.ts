@@ -1,16 +1,24 @@
-export function createSequentialQueue() {
-  const queues = new Map<string, Promise<void>>();
+import { enqueueKeyedTask } from "openclaw/plugin-sdk/keyed-async-queue";
+import { raceWithTimeout } from "openclaw/plugin-sdk/time-runtime";
 
-  return (key: string, task: () => Promise<void>): Promise<void> => {
-    const previous = queues.get(key) ?? Promise.resolve();
-    const next = previous.then(task, task);
-    queues.set(key, next);
-    const cleanup = () => {
-      if (queues.get(key) === next) {
-        queues.delete(key);
-      }
-    };
-    next.then(cleanup, cleanup);
-    return next;
-  };
+const DEFAULT_TASK_TIMEOUT_MS = 5 * 60 * 1000;
+
+interface SequentialQueueOptions {
+  /** Timed-out tasks keep running, but stop blocking later same-key tasks. */
+  onTaskTimeout?: (key: string, timeoutMs: number) => void;
+}
+
+export function createSequentialQueue(options: SequentialQueueOptions = {}) {
+  const queues = new Map<string, Promise<void>>();
+  const onTaskTimeout = options.onTaskTimeout;
+
+  return (key: string, task: () => Promise<void>): Promise<void> =>
+    enqueueKeyedTask({
+      tails: queues,
+      key,
+      task: () =>
+        raceWithTimeout(task, DEFAULT_TASK_TIMEOUT_MS, () => {
+          onTaskTimeout?.(key, DEFAULT_TASK_TIMEOUT_MS);
+        }),
+    });
 }

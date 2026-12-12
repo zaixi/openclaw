@@ -1,24 +1,28 @@
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import "../../../test-utils/prepare-compiled-subprocesses.js";
+import type { OpenClawConfig } from "../../../config/types.js";
+import type { PluginDoctorConfigContracts } from "../../../plugins/doctor-contract-registry.js";
+import { createPluginDoctorConfigContractsFixture } from "../../../plugins/doctor-contract-registry.test-fixtures.js";
+import type * as ChannelLegacyMigrate from "./channel-legacy-config-migrate.js";
 
-const applyPluginDoctorCompatibilityMigrations = vi.hoisted(() => vi.fn());
+const applyPreparedCompatibility = vi.hoisted(() =>
+  vi.fn<PluginDoctorConfigContracts["applyCompatibilityMigrations"]>(),
+);
+const contracts = createPluginDoctorConfigContractsFixture({
+  applyCompatibilityMigrations: applyPreparedCompatibility,
+});
 const loadBundledChannelDoctorContractApi = vi.hoisted(() => vi.fn());
 const getBootstrapChannelPlugin = vi.hoisted(() => vi.fn());
 
-vi.mock("../../../plugins/doctor-contract-registry.js", () => ({
-  applyPluginDoctorCompatibilityMigrations: (...args: unknown[]) =>
-    applyPluginDoctorCompatibilityMigrations(...args),
-}));
-
+// mock-isolation: Supply migration contracts without activating channel runtimes.
 vi.mock("../../../channels/plugins/doctor-contract-api.js", () => ({
-  loadBundledChannelDoctorContractApi: (...args: unknown[]) =>
-    loadBundledChannelDoctorContractApi(...args),
+  loadBundledChannelDoctorContractApi,
 }));
 
-vi.mock("../../../channels/plugins/bootstrap-registry.js", () => ({
-  getBootstrapChannelPlugin: (...args: unknown[]) => getBootstrapChannelPlugin(...args),
-}));
+// mock-isolation: The fixture owns bootstrap lookup; no runtime plugin registry is loaded.
+vi.mock("../../../channels/plugins/bootstrap-registry.js", () => ({ getBootstrapChannelPlugin }));
 
-let applyChannelDoctorCompatibilityMigrations: typeof import("./channel-legacy-config-migrate.js").applyChannelDoctorCompatibilityMigrations;
+let applyChannelDoctorCompatibilityMigrations: typeof ChannelLegacyMigrate.applyChannelDoctorCompatibilityMigrations;
 
 beforeAll(async () => {
   // Commands runs on the shared non-isolated worker, so reload after installing
@@ -29,122 +33,122 @@ beforeAll(async () => {
 });
 
 beforeEach(() => {
-  applyPluginDoctorCompatibilityMigrations.mockReset();
+  applyPreparedCompatibility.mockReset().mockImplementation((config) => ({ config, changes: [] }));
   loadBundledChannelDoctorContractApi.mockReset();
   getBootstrapChannelPlugin.mockReset();
 });
 
 describe("bundled channel legacy config migrations", () => {
-  it("prefers bundled channel doctor contract normalizers before plugin registry fallback", () => {
-    loadBundledChannelDoctorContractApi.mockImplementation((channelId: string) =>
-      channelId === "slack"
-        ? {
-            normalizeCompatibilityConfig: ({
-              cfg,
-            }: {
-              cfg: { channels?: { slack?: Record<string, unknown> } };
-            }) => ({
-              config: {
-                ...cfg,
-                channels: {
-                  ...cfg.channels,
-                  slack: {
-                    ...cfg.channels?.slack,
-                    normalizedByBundledContract: true,
-                  },
-                },
-              },
-              changes: ["Normalized channels.slack via bundled doctor contract."],
-            }),
-          }
-        : undefined,
-    );
-    getBootstrapChannelPlugin.mockReturnValue(undefined);
-
-    const result = applyChannelDoctorCompatibilityMigrations({
-      channels: {
-        slack: {
-          streaming: true,
-        },
+  it("does not treat channel metadata or blank ids as channel plugins", () => {
+    applyChannelDoctorCompatibilityMigrations(
+      {
+        channels: { defaults: {}, modelByChannel: { discord: "openai/gpt-5.6-luna" }, " ": {} },
       },
-    });
+      { pluginCompatibility: contracts },
+    );
 
-    expect(applyPluginDoctorCompatibilityMigrations).not.toHaveBeenCalled();
-    expect(loadBundledChannelDoctorContractApi).toHaveBeenCalledWith("slack");
-    const nextChannels = (result.next.channels ?? {}) as {
-      slack?: Record<string, unknown>;
-    };
-    expect(nextChannels.slack).toMatchObject({
-      streaming: true,
-      normalizedByBundledContract: true,
-    });
-    expect(result.changes).toEqual(["Normalized channels.slack via bundled doctor contract."]);
+    expect(loadBundledChannelDoctorContractApi).not.toHaveBeenCalled();
+    expect(getBootstrapChannelPlugin).not.toHaveBeenCalled();
   });
 
-  it("normalizes legacy private-network aliases exposed through bundled contract surfaces", () => {
-    loadBundledChannelDoctorContractApi.mockReturnValue(undefined);
-    getBootstrapChannelPlugin.mockReturnValue(undefined);
-    applyPluginDoctorCompatibilityMigrations.mockReturnValueOnce({
-      config: {
-        channels: {
-          mattermost: {
-            network: {
-              dangerouslyAllowPrivateNetwork: true,
-            },
-            accounts: {
-              work: {
-                network: {
-                  dangerouslyAllowPrivateNetwork: false,
-                },
-              },
-            },
-          },
-        },
-      },
-      changes: [
-        "Moved channels.mattermost.allowPrivateNetwork → channels.mattermost.network.dangerouslyAllowPrivateNetwork (true).",
-        "Moved channels.mattermost.accounts.work.allowPrivateNetwork → channels.mattermost.accounts.work.network.dangerouslyAllowPrivateNetwork (false).",
-      ],
+  it("only renames heartbeat blocks that use the common visibility shape", () => {
+    loadBundledChannelDoctorContractApi.mockReturnValue({
+      normalizeCompatibilityConfig: ({ cfg }: { cfg: OpenClawConfig }) => ({
+        config: cfg,
+        changes: [],
+      }),
     });
 
-    const result = applyChannelDoctorCompatibilityMigrations({
-      channels: {
-        mattermost: {
-          allowPrivateNetwork: true,
-          accounts: {
-            work: {
-              allowPrivateNetwork: false,
-            },
-          },
-        },
-      },
-    });
-
-    expect(applyPluginDoctorCompatibilityMigrations).toHaveBeenCalledWith(expect.any(Object), {
-      pluginIds: ["mattermost"],
-    });
-
-    const nextChannels = (result.next.channels ?? {}) as {
-      mattermost?: Record<string, unknown>;
+    const customHeartbeat = {
+      heartbeat: { visibility: "hidden", intervalMs: 1000 },
+      accounts: { work: { heartbeat: { visibility: "visible" } }, empty: { heartbeat: {} } },
     };
-
-    expect(nextChannels.mattermost).toEqual({
-      network: {
-        dangerouslyAllowPrivateNetwork: true,
-      },
-      accounts: {
-        work: {
-          network: {
-            dangerouslyAllowPrivateNetwork: false,
+    const result = applyChannelDoctorCompatibilityMigrations(
+      {
+        channels: {
+          feishu: structuredClone(customHeartbeat),
+          slack: {
+            heartbeat: { showOk: true },
+            accounts: { work: { heartbeat: { showAlerts: false } } },
           },
         },
       },
-    });
-    expect(result.changes).toEqual(
-      expect.arrayContaining([
-        "Moved channels.mattermost.allowPrivateNetwork → channels.mattermost.network.dangerouslyAllowPrivateNetwork (true).",
-        "Moved channels.mattermost.accounts.work.allowPrivateNetwork → channels.mattermost.accounts.work.network.dangerouslyAllowPrivateNetwork (false).",
-      ]),
+      { pluginCompatibility: contracts },
     );
+
+    expect(result.next.channels).toEqual({
+      feishu: customHeartbeat,
+      slack: {
+        heartbeatVisibility: { showOk: true },
+        accounts: { work: { heartbeatVisibility: { showAlerts: false } } },
+      },
+    });
+  });
+
+  it.each([false, true])(
+    "prefers bundled channel doctor contracts (pluginContracts=%s)",
+    (pluginContracts) => {
+      loadBundledChannelDoctorContractApi.mockImplementation((channelId: string) =>
+        channelId === "slack"
+          ? {
+              normalizeCompatibilityConfig: ({ cfg }: { cfg: OpenClawConfig }) => ({
+                config: {
+                  channels: {
+                    slack: { ...cfg.channels?.slack, normalizedByBundledContract: true },
+                  },
+                },
+                changes: ["Normalized channels.slack via bundled doctor contract."],
+              }),
+            }
+          : undefined,
+      );
+
+      const result = applyChannelDoctorCompatibilityMigrations(
+        { channels: { slack: { streaming: true } } },
+        pluginContracts ? { pluginCompatibility: contracts } : { pluginContracts: false },
+      );
+      expect(loadBundledChannelDoctorContractApi).toHaveBeenCalledWith("slack");
+      expect(result.next).toHaveProperty("channels.slack", {
+        streaming: true,
+        normalizedByBundledContract: true,
+      });
+      expect(result.changes).toEqual(["Normalized channels.slack via bundled doctor contract."]);
+    },
+  );
+
+  it("applies prepared repairs after bundled normalizers without changing the input", () => {
+    loadBundledChannelDoctorContractApi.mockReturnValue({
+      normalizeCompatibilityConfig: ({ cfg }: { cfg: OpenClawConfig }) => ({
+        config: { ...cfg, gateway: { ...cfg.gateway, port: 20000 } },
+        changes: ["bundled repair"],
+      }),
+    });
+    applyPreparedCompatibility.mockImplementation((config) => ({
+      config: {
+        ...config,
+        gateway: {
+          ...config.gateway,
+          bind: config.gateway?.port === 20000 ? "loopback" : "auto",
+        },
+      },
+      changes: ["prepared repair"],
+    }));
+    const config = { gateway: { port: 19000 }, channels: { slack: { streaming: true } } };
+
+    expect(
+      applyChannelDoctorCompatibilityMigrations(config, {
+        pluginCompatibility: contracts,
+      }),
+    ).toEqual({
+      next: {
+        gateway: { port: 20000, bind: "loopback" },
+        channels: { slack: { streaming: true } },
+      },
+      changes: ["bundled repair", "prepared repair"],
+    });
+    expect(config).toEqual({
+      gateway: { port: 19000 },
+      channels: { slack: { streaming: true } },
+    });
   });
 });

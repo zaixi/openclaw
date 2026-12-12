@@ -1,88 +1,43 @@
+import type { ChannelIngressContextBinding } from "openclaw/plugin-sdk/channel-ingress-runtime";
 import {
   resolveChannelGroupPolicy,
   resolveChannelGroupRequireMention,
 } from "openclaw/plugin-sdk/channel-policy";
-import type {
-  ChannelGroupPolicy,
-  DmPolicy,
-  GroupPolicy,
-  OpenClawConfig,
-} from "openclaw/plugin-sdk/config-types";
-import { resolveDefaultGroupPolicy } from "openclaw/plugin-sdk/runtime-group-policy";
+import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
 import {
-  readStoreAllowFromForDmPolicy,
-  resolveEffectiveAllowFromLists,
-  resolveDmGroupAccessWithCommandGate,
-} from "openclaw/plugin-sdk/security-runtime";
-import { resolveGroupSessionKey } from "openclaw/plugin-sdk/session-store-runtime";
-import { resolveWhatsAppAccount, type ResolvedWhatsAppAccount } from "./accounts.js";
-import { getSelfIdentity, getSenderIdentity } from "./identity.js";
-import type { WebInboundMessage } from "./inbound/types.js";
-import { resolveWhatsAppRuntimeGroupPolicy } from "./runtime-group-policy.js";
-import { isSelfChatMode, normalizeE164 } from "./text-runtime.js";
+  resolveDefaultGroupPolicy,
+  resolveOpenProviderRuntimeGroupPolicy,
+} from "openclaw/plugin-sdk/runtime-group-policy";
+import { normalizeE164 } from "openclaw/plugin-sdk/text-utility-runtime";
+import { resolveWhatsAppAccount } from "./accounts.js";
+import { getSelfIdentity, getSenderIdentity, resolveComparableIdentity } from "./identity.js";
+import { resolveWhatsAppGroupConversationId } from "./inbound/group-conversation.js";
+import type { AdmittedWebInboundMessage } from "./inbound/types.js";
+import { getWhatsAppRuntime } from "./runtime.js";
+import { isSelfChatMode } from "./targets-runtime.js";
 
-export type ResolvedWhatsAppInboundPolicy = {
-  account: ResolvedWhatsAppAccount;
-  dmPolicy: DmPolicy;
-  groupPolicy: GroupPolicy;
-  configuredAllowFrom: string[];
-  dmAllowFrom: string[];
-  groupAllowFrom: string[];
-  isSelfChat: boolean;
-  providerMissingFallbackApplied: boolean;
-  shouldReadStorePairingApprovals: boolean;
-  isSamePhone: (value?: string | null) => boolean;
-  isDmSenderAllowed: (allowEntries: string[], sender?: string | null) => boolean;
-  isGroupSenderAllowed: (allowEntries: string[], sender?: string | null) => boolean;
-  resolveConversationGroupPolicy: (conversationId: string) => ChannelGroupPolicy;
-  resolveConversationRequireMention: (conversationId: string) => boolean;
-};
+type ResolvedWhatsAppInboundPolicy = ReturnType<typeof resolveWhatsAppInboundPolicy>;
 
-function resolveGroupConversationId(conversationId: string): string {
-  return (
-    resolveGroupSessionKey({
-      From: conversationId,
-      ChatType: "group",
-      Provider: "whatsapp",
-    })?.id ?? conversationId
-  );
-}
+// Brazilian mobiles gained a ninth digit (+55, area code, 9, eight digits), but WhatsApp still
+// identifies many older accounts by the eight-digit form. Mobile numbers began with 6-9 before
+// the change and landlines never do, so dropping that 9 cannot match a different line.
+const BRAZIL_NINTH_DIGIT_MOBILE_RE = /^\+55(\d{2})9([6-9]\d{7})$/;
 
-function isNormalizedSenderAllowed(allowEntries: string[], sender?: string | null): boolean {
-  if (allowEntries.includes("*")) {
-    return true;
+function normalizeWhatsAppIngressPhone(value: string): string | null {
+  const trimmed = value.trim();
+  if (!trimmed || resolveComparableIdentity({ jid: trimmed }, undefined, false).lid) {
+    return null;
   }
-  const normalizedSender = normalizeE164(sender ?? "");
-  if (!normalizedSender) {
-    return false;
-  }
-  const normalizedEntrySet = new Set(
-    allowEntries
-      .map((entry) => normalizeE164(entry))
-      .filter((entry): entry is string => Boolean(entry)),
-  );
-  return normalizedEntrySet.has(normalizedSender);
-}
-
-function buildResolvedWhatsAppGroupConfig(params: {
-  groupPolicy: GroupPolicy;
-  groups: ResolvedWhatsAppAccount["groups"];
-}): OpenClawConfig {
-  return {
-    channels: {
-      whatsapp: {
-        groupPolicy: params.groupPolicy,
-        groups: params.groups,
-      },
-    },
-  } as OpenClawConfig;
+  const e164 = normalizeE164(trimmed);
+  const brazilMobile = BRAZIL_NINTH_DIGIT_MOBILE_RE.exec(e164);
+  return brazilMobile ? `+55${brazilMobile[1]}${brazilMobile[2]}` : e164;
 }
 
 export function resolveWhatsAppInboundPolicy(params: {
   cfg: OpenClawConfig;
   accountId?: string | null;
   selfE164?: string | null;
-}): ResolvedWhatsAppInboundPolicy {
+}) {
   const account = resolveWhatsAppAccount({
     cfg: params.cfg,
     accountId: params.accountId,
@@ -91,26 +46,19 @@ export function resolveWhatsAppInboundPolicy(params: {
   const dmPolicy = account.dmPolicy ?? "pairing";
   const dmAllowFrom =
     configuredAllowFrom.length > 0 ? configuredAllowFrom : params.selfE164 ? [params.selfE164] : [];
-  const groupAllowFrom =
-    account.groupAllowFrom ??
-    (configuredAllowFrom.length > 0 ? configuredAllowFrom : undefined) ??
-    [];
-  const { effectiveGroupAllowFrom } = resolveEffectiveAllowFromLists({
-    allowFrom: configuredAllowFrom,
-    groupAllowFrom,
-  });
+  const groupAllowFrom = account.groupAllowFrom?.length
+    ? account.groupAllowFrom
+    : configuredAllowFrom;
   const defaultGroupPolicy = resolveDefaultGroupPolicy(params.cfg);
-  const { groupPolicy, providerMissingFallbackApplied } = resolveWhatsAppRuntimeGroupPolicy({
+  const { groupPolicy, providerMissingFallbackApplied } = resolveOpenProviderRuntimeGroupPolicy({
     providerConfigPresent: params.cfg.channels?.whatsapp !== undefined,
     groupPolicy: account.groupPolicy,
     defaultGroupPolicy,
   });
-  const resolvedGroupCfg = buildResolvedWhatsAppGroupConfig({
-    groupPolicy,
-    groups: account.groups,
-  });
-  const isSamePhone = (value?: string | null) =>
-    typeof value === "string" && typeof params.selfE164 === "string" && value === params.selfE164;
+  const resolvedGroupCfg: OpenClawConfig = {
+    channels: { whatsapp: { groupPolicy, groups: account.groups } },
+  };
+  const isSamePhone = (value?: string | null) => value != null && value === params.selfE164;
   return {
     account,
     dmPolicy,
@@ -120,79 +68,101 @@ export function resolveWhatsAppInboundPolicy(params: {
     groupAllowFrom,
     isSelfChat: account.selfChatMode ?? isSelfChatMode(params.selfE164, configuredAllowFrom),
     providerMissingFallbackApplied,
-    shouldReadStorePairingApprovals: dmPolicy !== "allowlist",
     isSamePhone,
-    isDmSenderAllowed: (allowEntries, sender) =>
-      isSamePhone(sender) || isNormalizedSenderAllowed(allowEntries, sender),
-    isGroupSenderAllowed: (allowEntries, sender) => isNormalizedSenderAllowed(allowEntries, sender),
-    resolveConversationGroupPolicy: (conversationId) =>
+    resolveConversationGroupPolicy: (conversationId: string) =>
       resolveChannelGroupPolicy({
         cfg: resolvedGroupCfg,
         channel: "whatsapp",
-        groupId: resolveGroupConversationId(conversationId),
-        hasGroupAllowFrom: effectiveGroupAllowFrom.length > 0,
+        groupId: resolveWhatsAppGroupConversationId(conversationId),
+        hasGroupAllowFrom: groupAllowFrom.length > 0,
       }),
-    resolveConversationRequireMention: (conversationId) =>
+    resolveConversationRequireMention: (conversationId: string) =>
       resolveChannelGroupRequireMention({
         cfg: resolvedGroupCfg,
         channel: "whatsapp",
-        groupId: resolveGroupConversationId(conversationId),
+        groupId: resolveWhatsAppGroupConversationId(conversationId),
       }),
   };
 }
 
+export async function resolveWhatsAppIngressAccess(params: {
+  cfg: OpenClawConfig;
+  policy: ResolvedWhatsAppInboundPolicy;
+  isGroup: boolean;
+  conversationId: string;
+  senderId?: string | null;
+  includeCommand?: boolean;
+  contextBinding?: ChannelIngressContextBinding;
+}) {
+  return await getWhatsAppRuntime().channel.inbound.ingress.resolveStable({
+    channelId: "whatsapp",
+    accountId: params.policy.account.accountId,
+    identity: {
+      key: "whatsapp-sender-phone",
+      // Baileys reads the sender from WhatsApp's authenticated stanza metadata (Noise-pinned
+      // linked-device session), never from message text or display names.
+      authentication: "verified",
+      normalize: normalizeWhatsAppIngressPhone,
+      sensitivity: "pii",
+      entryIdPrefix: "whatsapp-entry",
+    },
+    cfg: params.cfg,
+    useDefaultPairingStore: true,
+    subject: { stableId: params.senderId ?? "" },
+    conversation: {
+      kind: params.isGroup ? "group" : "direct",
+      id: params.conversationId,
+    },
+    contextBinding: params.contextBinding,
+    dmPolicy: params.policy.dmPolicy,
+    groupPolicy: params.policy.groupPolicy,
+    policy: {
+      groupAllowFromFallbackToAllowFrom: false,
+    },
+    providerMissingFallbackApplied: params.policy.providerMissingFallbackApplied,
+    // Keep implicit self access direct-only; groups reuse this list for command ownership.
+    allowFrom:
+      !params.isGroup &&
+      params.policy.account.selfChatMode !== false &&
+      params.senderId &&
+      params.policy.isSamePhone(params.senderId)
+        ? [...params.policy.dmAllowFrom, params.senderId]
+        : params.policy.dmAllowFrom,
+    groupAllowFrom: params.policy.groupAllowFrom,
+    command: params.includeCommand === true ? {} : undefined,
+  });
+}
+
 export async function resolveWhatsAppCommandAuthorized(params: {
   cfg: OpenClawConfig;
-  msg: WebInboundMessage;
+  msg: AdmittedWebInboundMessage;
   policy?: ResolvedWhatsAppInboundPolicy;
+  authDir?: string;
 }): Promise<boolean> {
-  const useAccessGroups = params.cfg.commands?.useAccessGroups !== false;
-  if (!useAccessGroups) {
-    return true;
-  }
-
-  const self = getSelfIdentity(params.msg);
+  const self = getSelfIdentity(params.msg, params.authDir);
+  const admission = params.msg.admission;
   const policy =
     params.policy ??
     resolveWhatsAppInboundPolicy({
       cfg: params.cfg,
-      accountId: params.msg.accountId,
+      accountId: admission.accountId,
       selfE164: self.e164 ?? null,
     });
-  const isGroup = params.msg.chatType === "group";
-  const sender = getSenderIdentity(params.msg);
-  const dmSender = sender.e164 ?? params.msg.from ?? "";
+  const isGroup = admission.conversation.kind === "group";
+  const sender = getSenderIdentity(params.msg, params.authDir);
+  const dmSender = sender.e164 ?? admission.conversation.id;
   const groupSender = sender.e164 ?? "";
-  const normalizedSender = normalizeE164(isGroup ? groupSender : dmSender);
-  if (!normalizedSender) {
+  if (!normalizeE164(isGroup ? groupSender : dmSender)) {
     return false;
   }
 
-  const storeAllowFrom =
-    isGroup || !policy.shouldReadStorePairingApprovals
-      ? []
-      : await readStoreAllowFromForDmPolicy({
-          provider: "whatsapp",
-          accountId: policy.account.accountId,
-          dmPolicy: policy.dmPolicy,
-          shouldRead: policy.shouldReadStorePairingApprovals,
-        });
-  const access = resolveDmGroupAccessWithCommandGate({
+  const access = await resolveWhatsAppIngressAccess({
+    cfg: params.cfg,
+    policy,
     isGroup,
-    dmPolicy: policy.dmPolicy,
-    groupPolicy: policy.groupPolicy,
-    allowFrom: policy.dmAllowFrom,
-    groupAllowFrom: policy.groupAllowFrom,
-    storeAllowFrom,
-    isSenderAllowed: (allowEntries) =>
-      isGroup
-        ? policy.isGroupSenderAllowed(allowEntries, groupSender)
-        : policy.isDmSenderAllowed(allowEntries, dmSender),
-    command: {
-      useAccessGroups,
-      allowTextCommands: true,
-      hasControlCommand: true,
-    },
+    conversationId: admission.conversation.id,
+    senderId: isGroup ? groupSender : dmSender,
+    includeCommand: true,
   });
-  return access.commandAuthorized;
+  return access.commandAccess.authorized;
 }

@@ -1,312 +1,369 @@
-import { describe, expect, it, vi } from "vitest";
-import { createBrowserRouteApp, createBrowserRouteResponse } from "./test-helpers.js";
+import fs from "node:fs";
+import path from "node:path";
+import { expectDefined } from "@openclaw/normalization-core";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import chromeExtensionManifest from "../../../chrome-extension/manifest.json" with { type: "json" };
+import { useAutoCleanupTempDirTracker } from "../../../test-support.js";
+import type { ProfileContext } from "../server-context.js";
+import { makeBrowserProfile } from "../server-context.test-harness.js";
+import { createRouteFixture } from "./request.test-support.js";
+
+const graphics = vi.hoisted(() => ({ endpoint: vi.fn(), read: vi.fn() }));
 
 vi.mock("../chrome-mcp.js", () => ({
   getChromeMcpPid: vi.fn(() => 4321),
+  takeChromeMcpSnapshot: vi.fn(async () => ({})),
 }));
 
-const { BrowserProfileUnavailableError } = await import("../errors.js");
+vi.mock("../chrome.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../chrome.js")>()),
+  getChromeWebSocketEndpoint: graphics.endpoint,
+}));
+vi.mock("../cdp.helpers.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../cdp.helpers.js")>()),
+  withCdpSocket: graphics.read,
+}));
+
+const { ProfileRestartRequiredError } = await import("../server-context.lifecycle.js");
 const { registerBrowserBasicRoutes } = await import("./basic.js");
 
-function createExistingSessionProfileState(params?: {
-  isHttpReachable?: () => Promise<boolean>;
-  isTransportAvailable?: () => Promise<boolean>;
-  isReachable?: () => Promise<boolean>;
-}) {
-  return {
-    resolved: {
-      enabled: true,
-      headless: false,
-      noSandbox: false,
-      executablePath: undefined,
-    },
-    profiles: new Map(),
-    forProfile: () =>
-      ({
-        profile: {
-          name: "chrome-live",
-          driver: "existing-session",
-          cdpPort: 0,
-          cdpUrl: "",
-          userDataDir: "/tmp/brave-profile",
-          color: "#00AA00",
-          executablePath: "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
-          headless: false,
-          attachOnly: true,
-        },
-        isHttpReachable: params?.isHttpReachable ?? (async () => true),
-        isTransportAvailable: params?.isTransportAvailable ?? (async () => true),
-        isReachable: params?.isReachable ?? (async () => true),
-      }) as never,
-  };
-}
+type Reachability = (
+  timeoutMs?: number,
+  options?: { ephemeral?: boolean; signal?: AbortSignal },
+) => Promise<boolean>;
+type ProbeOptions = {
+  ready?: boolean;
+  isReachable?: Reachability;
+  executablePath?: string;
+};
 
-function createManagedProfileState() {
-  return {
-    resolved: {
-      enabled: true,
-      headless: false,
-      headlessSource: "default",
-      noSandbox: false,
-      executablePath: undefined,
-    },
-    profiles: new Map(),
-    forProfile: () =>
-      ({
-        profile: {
-          name: "openclaw",
-          driver: "openclaw",
-          cdpPort: 18800,
-          cdpUrl: "http://127.0.0.1:18800",
-          cdpHost: "127.0.0.1",
-          cdpIsLoopback: true,
-          userDataDir: "/tmp/openclaw-profile",
-          color: "#FF4500",
-          headless: false,
-          headlessSource: "default",
-          attachOnly: false,
-        },
-        isHttpReachable: async () => false,
-        isTransportAvailable: async () => false,
-        isReachable: async () => false,
-      }) as never,
-  };
-}
-
-async function callBasicRouteWithState(params: {
-  query?: Record<string, string>;
-  state: ReturnType<typeof createExistingSessionProfileState>;
-}) {
-  const { app, getHandlers } = createBrowserRouteApp();
-  registerBrowserBasicRoutes(app, {
-    state: () => params.state,
-    forProfile: params.state.forProfile,
-  } as never);
-
-  const handler = getHandlers.get("/");
-  expect(handler).toBeTypeOf("function");
-
-  const response = createBrowserRouteResponse();
-  await handler?.({ params: {}, query: params.query ?? { profile: "chrome-live" } }, response.res);
-  return response;
-}
-
-async function callStartRoute(params: {
-  profile?: Record<string, unknown>;
-  query?: Record<string, unknown>;
-}) {
-  const ensureBrowserAvailable = vi.fn(async () => {});
-  const profile = {
-    name: "openclaw",
-    driver: "openclaw",
-    cdpPort: 18800,
-    cdpUrl: "http://127.0.0.1:18800",
-    cdpHost: "127.0.0.1",
-    cdpIsLoopback: true,
-    userDataDir: "/tmp/openclaw-profile",
-    color: "#FF4500",
-    headless: false,
+function makeState(
+  profileOverrides: Parameters<typeof makeBrowserProfile>[0] = {},
+  options: ProbeOptions = {},
+) {
+  const profile = makeBrowserProfile({
+    headless: true,
     headlessSource: "default",
-    attachOnly: false,
-    ...params.profile,
+    ...profileOverrides,
+  });
+  const ready = options.ready ?? false;
+  const isReachable =
+    options.isReachable ?? (async () => profile.driver === "existing-session" && ready);
+  const isTransportAvailable: ProfileContext["isTransportAvailable"] = async (
+    ms,
+    signal,
+    probe,
+  ) => {
+    if (ready && probe) {
+      const pageReady = await isReachable(ms, { ephemeral: true, signal });
+      probe.onResult(pageReady ? 1 : null);
+    }
+    return ready;
   };
-  const { app, postHandlers } = createBrowserRouteApp();
-  registerBrowserBasicRoutes(app, {
-    state: () => ({ resolved: { enabled: true, headless: false }, profiles: new Map() }),
-    forProfile: () =>
-      ({
-        profile,
-        ensureBrowserAvailable,
-      }) as never,
+  return {
+    resolved: {
+      enabled: true,
+      headless: profile.headless,
+      noSandbox: false,
+      executablePath: options.executablePath,
+    },
+    profiles: new Map(),
+    forProfile: () => ({ profile, isHttpReachable: async () => ready, isTransportAvailable }),
+  };
+}
+
+function existingState(options: ProbeOptions = {}) {
+  return makeState(
+    {
+      name: "chrome-live",
+      driver: "existing-session",
+      cdpPort: 0,
+      cdpUrl: "",
+      headless: false,
+      headlessSource: undefined,
+      attachOnly: true,
+    },
+    { ready: true, ...options },
+  );
+}
+
+async function callRoute(params: {
+  route?: "/" | "/doctor" | "/start";
+  query?: Record<string, unknown>;
+  state: ReturnType<typeof makeState>;
+  signal?: AbortSignal;
+  forProfile?: () => unknown;
+  expectedStatus?: number;
+}) {
+  const routes = createRouteFixture();
+  registerBrowserBasicRoutes(routes.app, {
+    state: () => params.state,
+    forProfile: params.forProfile ?? params.state.forProfile,
   } as never);
 
-  const handler = postHandlers.get("/start");
-  expect(handler).toBeTypeOf("function");
+  const response = await routes.request(
+    params.route === "/start" ? "post" : "get",
+    params.route ?? "/",
+    {
+      query: params.query ?? { profile: params.state.forProfile().profile.name },
+      ...(params.signal ? { signal: params.signal } : {}),
+    },
+  );
+  expect(response.statusCode).toBe(params.expectedStatus ?? 200);
+  expect(response.body).toBeTypeOf("object");
+  return response.body as Record<string, unknown>;
+}
 
-  const response = createBrowserRouteResponse();
-  await handler?.({ params: {}, query: params.query ?? {} }, response.res);
-  return { response, ensureBrowserAvailable };
+function trackLaunch(
+  state: ReturnType<typeof makeState>,
+  mode: { headless?: boolean; headlessSource?: string } = {},
+) {
+  state.profiles.set("openclaw", {
+    running: {
+      pid: 222,
+      exe: { kind: "chromium" },
+      cdpPort: 18800,
+      ...mode,
+    },
+  });
 }
 
 describe("basic browser routes", () => {
-  it("reports Linux no-display headless fallback for local managed profiles", async () => {
-    const originalPlatform = process.platform;
-    const originalDisplay = process.env.DISPLAY;
-    const originalWayland = process.env.WAYLAND_DISPLAY;
-    Object.defineProperty(process, "platform", { value: "linux" });
-    delete process.env.DISPLAY;
-    delete process.env.WAYLAND_DISPLAY;
-    try {
-      const response = await callBasicRouteWithState({
-        query: { profile: "openclaw" },
-        state: createManagedProfileState(),
-      });
+  const tempDirs = useAutoCleanupTempDirTracker(afterEach);
 
-      expect(response.statusCode).toBe(200);
-      expect(response.body).toMatchObject({
-        profile: "openclaw",
-        headless: true,
-        headlessSource: "linux-display-fallback",
-      });
-    } finally {
-      Object.defineProperty(process, "platform", { value: originalPlatform });
-      if (originalDisplay === undefined) {
-        delete process.env.DISPLAY;
-      } else {
-        process.env.DISPLAY = originalDisplay;
-      }
-      if (originalWayland === undefined) {
-        delete process.env.WAYLAND_DISPLAY;
-      } else {
-        process.env.WAYLAND_DISPLAY = originalWayland;
-      }
-    }
+  it.skipIf(process.platform !== "linux")(
+    "doctor diagnoses an executable that cannot load without launching a browser",
+    async () => {
+      const executablePath = path.join(tempDirs.make("browser-doctor-"), "chrome");
+      fs.writeFileSync(
+        executablePath,
+        "#!/bin/sh\necho 'error while loading shared libraries: libnss3.so: cannot open shared object file' >&2\nexit 127\n",
+        { mode: 0o700 },
+      );
+      const state = makeState({ executablePath });
+      const report = await callRoute({ state, route: "/doctor" });
+      expect(report.ok).toBe(false);
+      expect(report.checks).toContainEqual(
+        expect.objectContaining({
+          id: "managed-executable",
+          status: "fail",
+          summary: expect.stringContaining("libnss3.so"),
+        }),
+      );
+      expect(JSON.stringify(report.checks)).not.toContain("launchable");
+      expect((await callRoute({ state })).detectError).toBeNull();
+    },
+  );
+
+  beforeEach(() => {
+    graphics.endpoint.mockReset();
+    graphics.read.mockReset();
   });
 
-  it("reports request-local headless source for tracked local launches", async () => {
-    const state = createManagedProfileState();
-    const profile = (state.forProfile() as { profile: unknown }).profile as never;
-    state.profiles.set("openclaw", {
-      profile,
-      running: {
-        pid: 222,
-        exe: { kind: "chromium", path: "/usr/bin/chromium" },
-        userDataDir: "/tmp/openclaw-profile",
-        cdpPort: 18800,
-        startedAt: Date.now(),
-        proc: {} as never,
-        headless: true,
-        headlessSource: "request",
-      },
-    });
+  it("reports version drift only from the selected extension profile owner", async () => {
+    const outdatedVersion = chromeExtensionManifest.version === "2.0.0" ? "1.0.0" : "2.0.0";
+    const state = {
+      ...makeState({ name: "chrome", driver: "extension", attachOnly: true }, { ready: true }),
+      extensionRelays: new Map([
+        ["chrome", { bridge: { identity: { extensionVersion: outdatedVersion } } }],
+        ["other", { bridge: { identity: { extensionVersion: chromeExtensionManifest.version } } }],
+      ]),
+    };
 
-    const response = await callBasicRouteWithState({
-      query: { profile: "openclaw" },
+    const report = await callRoute({
+      route: "/doctor",
+      query: { profile: "chrome" },
       state,
     });
+    expect(report.checks).toContainEqual(
+      expect.objectContaining({
+        id: "extension-version",
+        status: "warn",
+      }),
+    );
+    expect(report.status).not.toHaveProperty("chromeExtension");
+  });
 
-    expect(response.statusCode).toBe(200);
-    expect(response.body).toMatchObject({
+  it("releases the doctor transaction, restarts once, and retries the live probe", async () => {
+    const ensureBrowserAvailable = vi.fn(async () => {});
+    const ensureTabAvailable = vi
+      .fn()
+      .mockRejectedValueOnce(new ProfileRestartRequiredError())
+      .mockResolvedValueOnce({
+        targetId: "7",
+        url: "https://example.com",
+      });
+    const state = existingState();
+    const profileCtx = {
+      ...state.forProfile(),
+      ensureBrowserAvailable,
+      ensureTabAvailable,
+    };
+    await callRoute({
+      state,
+      forProfile: () => profileCtx,
+      route: "/doctor",
+      query: { profile: "chrome-live", deep: "true" },
+    });
+    expect(ensureBrowserAvailable).toHaveBeenCalledOnce();
+    expect(ensureTabAvailable).toHaveBeenCalledTimes(2);
+  });
+
+  it("discovers registered engines and reports the selected lightpanda contract", async () => {
+    const response = await callRoute({
+      state: makeState({ engine: "lightpanda", attachOnly: true }),
+    });
+    expect(response).toMatchObject({
+      engine: "lightpanda",
+      sessionScope: "connection",
+      screenshotFidelity: "none",
+    });
+    expect(response.availableEngines).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: "lightpanda", launchMode: "attach-only" }),
+        expect.objectContaining({ id: "chromium", launchMode: "managed-or-attach" }),
+      ]),
+    );
+  });
+
+  it.each([
+    {
+      name: "local profile",
+      route: "/doctor",
+      profile: { executablePath: process.execPath },
+      executablePath: "/definitely-missing-global-chromium",
+    },
+    {
+      name: "remote profile",
+      route: "/",
+      profile: {
+        cdpHost: "remote.example",
+        cdpIsLoopback: false,
+        cdpUrl: "http://remote.example:9222",
+        executablePath: "/definitely-missing-ignored-profile-chromium",
+      },
+      executablePath: process.execPath,
+    },
+  ] as const)(
+    "detects the owning executable for $name",
+    async ({ route, profile, executablePath }) => {
+      const response = await callRoute({
+        route,
+        state: makeState(profile, { executablePath }),
+      });
+      expect(route === "/doctor" ? response.status : response).toMatchObject({
+        executablePath: profile.executablePath,
+        detectedBrowser: "custom",
+        detectedExecutablePath: process.execPath,
+        detectError: null,
+      });
+      if (route === "/doctor") {
+        expect(response.ok).toBe(true);
+      }
+    },
+  );
+
+  it("reports request-local headless source for tracked local launches", async () => {
+    const state = makeState({
+      cdpUrl: "http://openclaw:relay-token@127.0.0.1:18800",
+    });
+    trackLaunch(state, { headless: true, headlessSource: "request" });
+
+    const response = await callRoute({ state });
+
+    expect(response).toMatchObject({
       profile: "openclaw",
       pid: 222,
       chosenBrowser: "chromium",
+      cdpUrl: "http://127.0.0.1:18800",
       headless: true,
       headlessSource: "request",
+      graphics: null,
     });
+    expect(graphics.endpoint).not.toHaveBeenCalled();
   });
 
-  it("maps existing-session status failures to JSON browser errors", async () => {
-    const response = await callBasicRouteWithState({
-      state: createExistingSessionProfileState({
-        isTransportAvailable: async () => {
-          throw new BrowserProfileUnavailableError("attach failed");
-        },
-      }),
-    });
+  it("keeps status passive and inspects graphics only for deep doctor", async () => {
+    const clock = vi.spyOn(Date, "now");
+    onTestFinished(() => clock.mockRestore());
+    const unavailable = {
+      status: "unavailable",
+      observedAt: 123,
+      reason: "SystemInfo.getInfo timed out",
+    } as const;
+    const available = {
+      status: "available",
+      observedAt: 456,
+      acceleration: "unknown",
+    } as const;
+    graphics.endpoint.mockResolvedValue({ url: "ws://127.0.0.1:18800/devtools/browser" });
+    graphics.read
+      .mockRejectedValueOnce(new Error(unavailable.reason))
+      .mockResolvedValue({ gpu: {} });
+    const state = makeState({}, { ready: true });
+    trackLaunch(state);
 
-    expect(response.statusCode).toBe(409);
-    expect(response.body).toMatchObject({ error: "attach failed" });
+    expect((await callRoute({ state })).graphics).toBeNull();
+    expect(graphics.read).not.toHaveBeenCalled();
+    for (const expected of [unavailable, available, available]) {
+      clock.mockReturnValue(expected.observedAt);
+      const report = await callRoute({ state, route: "/doctor", query: { deep: "true" } });
+      expect(report.status).toMatchObject({ graphics: expected });
+    }
+    expect((await callRoute({ state })).graphics).toMatchObject(available);
+    expect(graphics.read).toHaveBeenCalledTimes(2);
   });
 
-  it("reports Chrome MCP transport without fake CDP fields", async () => {
-    const response = await callBasicRouteWithState({
-      state: createExistingSessionProfileState(),
+  it.each([
+    ["true", {}, undefined],
+    ["maybe", {}, 'Invalid headless value. Use "true" or "false".'],
+    [
+      "true",
+      { name: "chrome-live", driver: "existing-session", attachOnly: true },
+      'Headless start override is only supported for locally launched openclaw profiles. Profile "chrome-live" is attach-only, remote, or existing-session.',
+    ],
+  ] as const)("validates start headless=%s for %j", async (headless, profile, error) => {
+    const ensureBrowserAvailable = vi.fn(async () => {});
+    const state = makeState({ headless: false, ...profile });
+    const body = await callRoute({
+      route: "/start",
+      state,
+      query: { headless },
+      expectedStatus: error ? 400 : 200,
+      forProfile: () => ({ profile: state.forProfile().profile, ensureBrowserAvailable }),
     });
-
-    expect(response.statusCode).toBe(200);
-    expect(response.body).toMatchObject({
-      profile: "chrome-live",
-      driver: "existing-session",
-      transport: "chrome-mcp",
-      running: true,
-      cdpPort: null,
-      cdpUrl: null,
-      userDataDir: "/tmp/brave-profile",
-      executablePath: "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
-      pid: 4321,
-    });
+    if (error) {
+      expect(body.error).toBe(error);
+      expect(ensureBrowserAvailable).not.toHaveBeenCalled();
+    } else {
+      expect(body).toEqual({ ok: true, profile: "openclaw" });
+      expect(ensureBrowserAvailable).toHaveBeenCalledWith({ headless: true });
+    }
   });
 
-  it("passes valid start headless override to local managed profiles", async () => {
-    const { response, ensureBrowserAvailable } = await callStartRoute({
-      query: { headless: "true" },
+  it("cancels an in-flight Chrome MCP page-readiness probe", async () => {
+    const controller = new AbortController();
+    const cancellation = new Error("browser status cancelled");
+    const isReachable = vi.fn<Reachability>(
+      async (_timeoutMs, options) =>
+        await new Promise<boolean>((_resolve, reject) => {
+          options?.signal?.addEventListener("abort", () => reject(cancellation), {
+            once: true,
+          });
+        }),
+    );
+
+    const pending = callRoute({
+      state: existingState({ isReachable }),
+      signal: controller.signal,
+      expectedStatus: 500,
     });
+    await vi.waitFor(() => expect(isReachable).toHaveBeenCalledOnce());
+    controller.abort(cancellation);
 
-    expect(response.statusCode).toBe(200);
-    expect(response.body).toEqual({ ok: true, profile: "openclaw" });
-    expect(ensureBrowserAvailable).toHaveBeenCalledWith({ headless: true });
-  });
-
-  it("rejects invalid start headless values", async () => {
-    const { response, ensureBrowserAvailable } = await callStartRoute({
-      query: { headless: "maybe" },
-    });
-
-    expect(response.statusCode).toBe(400);
-    expect(response.body).toMatchObject({
-      error: 'Invalid headless value. Use "true" or "false".',
-    });
-    expect(ensureBrowserAvailable).not.toHaveBeenCalled();
-  });
-
-  it("rejects start headless override for existing-session profiles", async () => {
-    const { response, ensureBrowserAvailable } = await callStartRoute({
-      profile: {
-        name: "chrome-live",
-        driver: "existing-session",
-        cdpPort: 0,
-        cdpUrl: "",
-        cdpHost: "",
-        cdpIsLoopback: true,
-        attachOnly: true,
-      },
-      query: { headless: "true" },
-    });
-
-    expect(response.statusCode).toBe(400);
-    expect(response.body).toMatchObject({
-      error:
-        'Headless start override is only supported for locally launched openclaw profiles. Profile "chrome-live" is attach-only, remote, or existing-session.',
-    });
-    expect(ensureBrowserAvailable).not.toHaveBeenCalled();
-  });
-
-  it("treats attach-only profiles as running when transport is available even if page reachability is false", async () => {
-    const response = await callBasicRouteWithState({
-      state: createExistingSessionProfileState({
-        isTransportAvailable: async () => true,
-        isReachable: async () => false,
-      }),
-    });
-
-    expect(response.statusCode).toBe(200);
-    expect(response.body).toMatchObject({
-      profile: "chrome-live",
-      driver: "existing-session",
-      transport: "chrome-mcp",
-      running: true,
-      cdpReady: true,
-    });
-  });
-
-  it("probes Chrome MCP transport only once for status", async () => {
-    const isHttpReachable = vi.fn(async () => true);
-    const isTransportAvailable = vi.fn(async () => true);
-
-    const response = await callBasicRouteWithState({
-      state: createExistingSessionProfileState({
-        isHttpReachable,
-        isTransportAvailable,
-      }),
-    });
-
-    expect(response.statusCode).toBe(200);
-    expect(isTransportAvailable).toHaveBeenCalledTimes(1);
-    expect(isHttpReachable).not.toHaveBeenCalled();
-    expect(response.body).toMatchObject({
-      cdpHttp: true,
-      cdpReady: true,
-      running: true,
-    });
+    const response = await pending;
+    expect(response.error).toBe("Error: browser status cancelled");
+    const [, options] = expectDefined(isReachable.mock.calls[0], "reachability probe");
+    expect(options?.signal).toMatchObject({ aborted: true, reason: cancellation });
   });
 });

@@ -1,7 +1,15 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
+import { createAgentsListTool } from "./agents-list-tool.js";
 
 const loadConfigMock = vi.fn<() => OpenClawConfig>();
+type AgentsConfig = NonNullable<OpenClawConfig["agents"]>;
+function configureAgents(
+  defaults: AgentsConfig["defaults"],
+  entries: AgentsConfig["entries"] = { main: {} },
+) {
+  loadConfigMock.mockReturnValue({ agents: { defaults, entries } });
+}
 
 vi.mock("../../config/config.js", async () => {
   const actual =
@@ -12,6 +20,26 @@ vi.mock("../../config/config.js", async () => {
   };
 });
 
+async function expectAgents(
+  agents: unknown[],
+  tool = createAgentsListTool({ agentSessionKey: "agent:main:main" }),
+) {
+  expect((await tool.execute("call", {})).details).toStrictEqual({
+    requester: "main",
+    allowAny: false,
+    agents,
+  });
+}
+
+function expectedAgent(
+  model: string,
+  agentRuntime: { id: string; source: string },
+  id = "main",
+  name?: string,
+) {
+  return { id, name, configured: true, model, agentRuntime };
+}
+
 describe("agents_list tool", () => {
   beforeEach(() => {
     vi.unstubAllEnvs();
@@ -19,126 +47,110 @@ describe("agents_list tool", () => {
   });
 
   it("returns model and agent runtime metadata for allowed agents", async () => {
-    loadConfigMock.mockReturnValue({
-      agents: {
-        defaults: {
-          model: "anthropic/claude-opus-4.5",
-          agentRuntime: { id: "pi", fallback: "pi" },
-          subagents: { allowAgents: ["codex"] },
-        },
-        list: [
-          { id: "main", default: true },
-          {
-            id: "codex",
-            name: "Codex",
-            model: "openai/gpt-5.5",
-            agentRuntime: { id: "codex", fallback: "none" },
+    configureAgents(
+      { model: "anthropic/claude-opus-4.5", subagents: { allowAgents: ["codex"] } },
+      {
+        main: {},
+        codex: {
+          name: "Codex",
+          model: "openai/gpt-5.5",
+          models: {
+            "openai/gpt-5.5": { agentRuntime: { id: "codex" } },
           },
-        ],
+        },
       },
-    } satisfies OpenClawConfig);
+    );
 
-    const { createAgentsListTool } = await import("./agents-list-tool.js");
+    const tool = createAgentsListTool({ agentSessionKey: "agent:main:main" });
+    expect(tool.outputSchema).toMatchObject({
+      type: "object",
+      required: ["requester", "allowAny", "agents"],
+    });
+    await expectAgents(
+      [expectedAgent("openai/gpt-5.5", { id: "codex", source: "model" }, "codex", "Codex")],
+      tool,
+    );
+  });
+
+  it.each([
+    {
+      selection: "a plain alias",
+      primary: "fast",
+      model: "openai/gpt-5.6-sol",
+      agentRuntime: { id: "codex", source: "model" },
+    },
+    {
+      selection: "an explicit provider with a colliding alias",
+      primary: "clawrouter/openai/gpt-5.6",
+      model: "clawrouter/openai/gpt-5.6",
+      agentRuntime: { id: "auto", source: "implicit" },
+    },
+  ])(
+    "reports canonical model and runtime for $selection",
+    async ({ primary, model, agentRuntime }) => {
+      // Alias expansion must not redirect an explicitly named registered provider.
+      configureAgents({
+        model: { primary },
+        models: {
+          "openai/gpt-5.6-sol": {
+            alias: primary,
+            agentRuntime: { id: "codex" },
+          },
+        },
+        subagents: { allowAgents: ["main"] },
+      });
+
+      await expectAgents([expectedAgent(model, agentRuntime)]);
+    },
+  );
+
+  it("returns all configured agents and advertises a wildcard allowlist", async () => {
+    configureAgents(
+      { subagents: { allowAgents: ["*"] } },
+      { main: {}, research: { name: "Research" }, coder: { name: "Coder" } },
+    );
     const result = await createAgentsListTool({ agentSessionKey: "agent:main:main" }).execute(
       "call",
       {},
     );
-
     expect(result.details).toMatchObject({
       requester: "main",
-      agents: [
-        {
-          id: "codex",
-          name: "Codex",
-          configured: true,
-          model: "openai/gpt-5.5",
-          agentRuntime: { id: "codex", fallback: "none", source: "agent" },
-        },
-      ],
+      allowAny: true,
+      agents: [{ id: "main" }, { id: "coder" }, { id: "research" }],
     });
+  });
+
+  it("does not advertise stale allowlist-only targets as spawnable agents", async () => {
+    loadConfigMock.mockReturnValue({
+      agents: {
+        entries: { main: { subagents: { allowAgents: ["stale"] } } },
+      },
+    } satisfies OpenClawConfig);
+
+    await expectAgents([]);
   });
 
   it("returns requester as the only target when no subagent allowlist is configured", async () => {
-    loadConfigMock.mockReturnValue({
-      agents: {
-        list: [{ id: "main", default: true }, { id: "codex" }],
-      },
-    } satisfies OpenClawConfig);
+    configureAgents({ model: "openai/gpt-5.6-sol" }, { main: {}, codex: {} });
 
-    const { createAgentsListTool } = await import("./agents-list-tool.js");
-    const result = await createAgentsListTool({ agentSessionKey: "agent:main:main" }).execute(
-      "call",
-      {},
-    );
-
-    expect(result.details).toMatchObject({
-      requester: "main",
-      allowAny: false,
-      agents: [
-        {
-          id: "main",
-          configured: true,
-        },
-      ],
-    });
+    await expectAgents([expectedAgent("openai/gpt-5.6-sol", { id: "codex", source: "implicit" })]);
   });
 
-  it("marks OPENCLAW_AGENT_RUNTIME and fallback env overrides as effective", async () => {
-    vi.stubEnv("OPENCLAW_AGENT_RUNTIME", "codex");
-    vi.stubEnv("OPENCLAW_AGENT_HARNESS_FALLBACK", "pi");
+  it("uses the persisted fixed-store owner for a bare requester key", async () => {
     loadConfigMock.mockReturnValue({
+      session: { store: "/tmp/shared-sessions.sqlite", scope: "global" },
       agents: {
-        defaults: {
-          model: "openai/gpt-5.5",
-          agentRuntime: { fallback: "none" },
-        },
-        list: [{ id: "main", default: true }],
+        ownership: "explicit",
+        defaults: { sessionStore: { agentId: "ops" } },
+        entries: { ops: {}, research: {} },
       },
-    } satisfies OpenClawConfig);
-
-    const { createAgentsListTool } = await import("./agents-list-tool.js");
-    const result = await createAgentsListTool({ agentSessionKey: "agent:main:main" }).execute(
-      "call",
-      {},
-    );
-
-    expect(result.details).toMatchObject({
-      agents: [
-        {
-          id: "main",
-          agentRuntime: { id: "codex", fallback: "pi", source: "env" },
-        },
-      ],
     });
-  });
 
-  it("preserves agent fallback-only overrides while inheriting default runtime id", async () => {
-    loadConfigMock.mockReturnValue({
-      agents: {
-        defaults: {
-          agentRuntime: { id: "auto", fallback: "pi" },
-          subagents: { allowAgents: ["strict"] },
-        },
-        list: [
-          { id: "main", default: true },
-          { id: "strict", agentRuntime: { fallback: "none" } },
-        ],
-      },
-    } satisfies OpenClawConfig);
-
-    const { createAgentsListTool } = await import("./agents-list-tool.js");
-    const result = await createAgentsListTool({ agentSessionKey: "agent:main:main" }).execute(
-      "call",
-      {},
-    );
+    const result = await createAgentsListTool({ agentSessionKey: "global" }).execute("call", {});
 
     expect(result.details).toMatchObject({
-      agents: [
-        {
-          id: "strict",
-          agentRuntime: { id: "auto", fallback: "none", source: "agent" },
-        },
-      ],
+      requester: "ops",
+      agents: [{ id: "ops", configured: true }],
     });
   });
 });

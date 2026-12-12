@@ -1,14 +1,17 @@
-import http from "node:http";
-import https from "node:https";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+const { installGlobalProxyMock, proxylineStopMock } = vi.hoisted(() => {
+  const stop = vi.fn();
+  return { proxylineStopMock: stop, installGlobalProxyMock: vi.fn(() => ({ stop })) };
+});
 
-vi.mock("../undici-global-dispatcher.js", () => ({
-  forceResetGlobalDispatcher: vi.fn(),
+vi.mock("../proxyline-runtime.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../proxyline-runtime.js")>()),
+  loadProxyline: () => ({ installGlobalProxy: installGlobalProxyMock }),
 }));
 
-vi.mock("global-agent", () => ({
-  bootstrap: vi.fn(),
-  createGlobalProxyAgent: vi.fn(),
+// mock-isolation: Lifecycle fixtures must not replace the worker's global HTTP dispatcher.
+vi.mock("../undici-global-dispatcher.js", () => ({
+  forceResetGlobalDispatcher: vi.fn(),
 }));
 
 vi.mock("../../../logger.js", () => ({
@@ -16,410 +19,214 @@ vi.mock("../../../logger.js", () => ({
   logWarn: vi.fn(),
 }));
 
-import { bootstrap as bootstrapGlobalAgent } from "global-agent";
 import { logInfo, logWarn } from "../../../logger.js";
-import { forceResetGlobalDispatcher } from "../undici-global-dispatcher.js";
 import {
-  _resetGlobalAgentBootstrapForTests,
-  dangerouslyBypassManagedProxyForGatewayLoopbackControlPlane,
-  startProxy,
+  getActiveManagedProxyLoopbackMode,
+  getActiveManagedProxyTlsOptions,
+  getActiveManagedProxyUrl,
+} from "./active-proxy-state.js";
+import { useProxyCaFiles } from "./proxy-ca.test-support.js";
+import {
+  ensureInheritedManagedProxyRoutingActive,
+  registerManagedProxyBrowserCdpBypass,
+  registerManagedProxyGatewayLoopbackBypass,
+  startProxy as startProxyRuntime,
   stopProxy,
+  type ProxyHandle,
 } from "./proxy-lifecycle.js";
+import { stopMockedProxylineHandles } from "./proxyline.test-support.js";
 
-const mockForceResetGlobalDispatcher = vi.mocked(forceResetGlobalDispatcher);
-const mockBootstrapGlobalAgent = vi.mocked(bootstrapGlobalAgent);
-const mockLogInfo = vi.mocked(logInfo);
-const mockLogWarn = vi.mocked(logWarn);
+const activeProxyHandles: ProxyHandle[] = [];
+const proxyUrl = "http://127.0.0.1:3128";
+
+function expectProxyInstall(options: Record<string, unknown>, call = 1) {
+  expect(installGlobalProxyMock).toHaveBeenNthCalledWith(
+    call,
+    expect.objectContaining({ mode: "managed", ...options }),
+  );
+}
+
+async function startProxy(
+  config: Parameters<typeof startProxyRuntime>[0] = { proxyUrl },
+): Promise<ProxyHandle> {
+  const handle = await startProxyRuntime(config);
+  if (handle === null) {
+    throw new Error("Expected managed proxy handle");
+  }
+  activeProxyHandles.push(handle);
+  return handle;
+}
+
+function expectEnv(values: Record<string, string | undefined>) {
+  for (const [key, value] of Object.entries(values)) {
+    expect(process.env[key], key).toBe(value);
+  }
+}
+
+function inheritProxy(inheritedUrl: string, caFile?: string) {
+  process.env.OPENCLAW_PROXY_ACTIVE = "1";
+  process.env.OPENCLAW_PROXY_LOOPBACK_MODE = "gateway-only";
+  process.env.HTTP_PROXY = inheritedUrl;
+  if (caFile) {
+    process.env.OPENCLAW_PROXY_CA_FILE = caFile;
+  }
+  ensureInheritedManagedProxyRoutingActive();
+}
 
 describe("startProxy", () => {
-  const savedEnv: Record<string, string | undefined> = {};
-  const envKeysToClean = [
-    "http_proxy",
-    "https_proxy",
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "no_proxy",
-    "NO_PROXY",
-    "GLOBAL_AGENT_HTTP_PROXY",
-    "GLOBAL_AGENT_HTTPS_PROXY",
-    "GLOBAL_AGENT_FORCE_GLOBAL_AGENT",
-    "GLOBAL_AGENT_NO_PROXY",
-    "OPENCLAW_PROXY_ACTIVE",
-    "OPENCLAW_PROXY_URL",
-  ];
-  const originalHttpRequest = http.request;
-  const originalHttpGet = http.get;
-  const originalHttpGlobalAgent = http.globalAgent;
-  const originalHttpsRequest = https.request;
-  const originalHttpsGet = https.get;
-  const originalHttpsGlobalAgent = https.globalAgent;
+  const envKeysToClean = ["http_proxy", "https_proxy", "all_proxy", "no_proxy"]
+    .flatMap((key) => [key, key.toUpperCase()])
+    .concat(["ACTIVE", "CA_FILE", "LOOPBACK_MODE", "URL"].map((key) => `OPENCLAW_PROXY_${key}`));
+  const writeTempCa = useProxyCaFiles();
 
   beforeEach(() => {
     for (const key of envKeysToClean) {
-      savedEnv[key] = process.env[key];
-      delete process.env[key];
+      vi.stubEnv(key, undefined);
     }
-    mockForceResetGlobalDispatcher.mockReset();
-    mockBootstrapGlobalAgent.mockReset();
-    mockLogInfo.mockReset();
-    mockLogWarn.mockReset();
-    _resetGlobalAgentBootstrapForTests();
-    (global as Record<string, unknown>)["GLOBAL_AGENT"] = undefined;
-    http.request = originalHttpRequest;
-    http.get = originalHttpGet;
-    http.globalAgent = originalHttpGlobalAgent;
-    https.request = originalHttpsRequest;
-    https.get = originalHttpsGet;
-    https.globalAgent = originalHttpsGlobalAgent;
+    vi.clearAllMocks();
   });
 
-  afterEach(() => {
-    for (const key of envKeysToClean) {
-      if (savedEnv[key] === undefined) {
-        delete process.env[key];
-      } else {
-        process.env[key] = savedEnv[key];
-      }
+  afterEach(async () => {
+    for (const handle of activeProxyHandles.splice(0).toReversed()) {
+      await stopProxy(handle);
     }
-    (global as Record<string, unknown>)["GLOBAL_AGENT"] = undefined;
-    http.request = originalHttpRequest;
-    http.get = originalHttpGet;
-    http.globalAgent = originalHttpGlobalAgent;
-    https.request = originalHttpsRequest;
-    https.get = originalHttpsGet;
-    https.globalAgent = originalHttpsGlobalAgent;
+    stopMockedProxylineHandles(installGlobalProxyMock.mock.results);
+    vi.unstubAllEnvs();
+    expect(getActiveManagedProxyUrl()).toBeUndefined();
   });
 
   it("returns null silently and does not touch env when not explicitly enabled", async () => {
-    const handle = await startProxy(undefined);
-
+    const handle = await startProxyRuntime(undefined);
     expect(handle).toBeNull();
     expect(process.env["http_proxy"]).toBeUndefined();
-    expect(process.env["GLOBAL_AGENT_HTTP_PROXY"]).toBeUndefined();
-    expect(mockForceResetGlobalDispatcher).not.toHaveBeenCalled();
-    expect(mockBootstrapGlobalAgent).not.toHaveBeenCalled();
-    expect(mockLogInfo).not.toHaveBeenCalled();
-    expect(mockLogWarn).not.toHaveBeenCalled();
+    expect(installGlobalProxyMock).not.toHaveBeenCalled();
+    expect(logInfo).not.toHaveBeenCalled();
+    expect(logWarn).not.toHaveBeenCalled();
+    await expect(stopProxy(handle)).resolves.toBeUndefined();
   });
 
-  it("throws when enabled without a proxy URL", async () => {
-    await expect(startProxy({ enabled: true })).rejects.toThrow(
-      "proxy: enabled but no HTTP proxy URL is configured",
-    );
-
-    expect(process.env["http_proxy"]).toBeUndefined();
-    expect(mockLogWarn).not.toHaveBeenCalled();
-  });
-
-  it("uses OPENCLAW_PROXY_URL when config proxyUrl is omitted", async () => {
-    process.env["OPENCLAW_PROXY_URL"] = "http://127.0.0.1:3128";
-
-    const handle = await startProxy({ enabled: true });
-
-    expect(handle?.proxyUrl).toBe("http://127.0.0.1:3128");
-    expect(process.env["HTTP_PROXY"]).toBe("http://127.0.0.1:3128");
-  });
-
-  it("prefers config proxyUrl over OPENCLAW_PROXY_URL", async () => {
-    process.env["OPENCLAW_PROXY_URL"] = "http://127.0.0.1:3128";
-
-    const handle = await startProxy({
-      enabled: true,
-      proxyUrl: "http://127.0.0.1:3129",
-    });
-
-    expect(handle?.proxyUrl).toBe("http://127.0.0.1:3129");
-    expect(process.env["HTTP_PROXY"]).toBe("http://127.0.0.1:3129");
-  });
-
-  it("throws for HTTPS proxy URLs from OPENCLAW_PROXY_URL", async () => {
+  it("uses HTTPS proxy URLs from OPENCLAW_PROXY_URL", async () => {
     process.env["OPENCLAW_PROXY_URL"] = "https://127.0.0.1:3128";
-
-    await expect(startProxy({ enabled: true })).rejects.toThrow("http:// forward proxy");
-
-    expect(process.env["HTTP_PROXY"]).toBeUndefined();
-    expect(mockLogWarn).not.toHaveBeenCalled();
+    const handle = await startProxy({});
+    expect(handle.proxyUrl).toBe("https://127.0.0.1:3128");
+    expect(process.env["HTTP_PROXY"]).toBe("https://127.0.0.1:3128");
+    expectProxyInstall({ proxyUrl: "https://127.0.0.1:3128" });
   });
 
-  it("sets both undici and global-agent proxy env vars", async () => {
+  it("passes configured proxy CA trust to Proxyline", async () => {
+    const caFile = writeTempCa("active-proxy-ca");
     const handle = await startProxy({
-      enabled: true,
-      proxyUrl: "http://127.0.0.1:3128",
+      proxyUrl: "https://127.0.0.1:3128",
+      tls: { caFile },
     });
+    expect(getActiveManagedProxyTlsOptions()).toEqual({ ca: "active-proxy-ca" });
+    expect(process.env["OPENCLAW_PROXY_CA_FILE"]).toBe(caFile);
+    expectProxyInstall({ proxyTls: { ca: "active-proxy-ca" } });
+    await stopProxy(handle);
+  });
 
-    expect(handle).not.toBeNull();
-    expect(process.env["http_proxy"]).toBe("http://127.0.0.1:3128");
-    expect(process.env["https_proxy"]).toBe("http://127.0.0.1:3128");
-    expect(process.env["HTTP_PROXY"]).toBe("http://127.0.0.1:3128");
-    expect(process.env["HTTPS_PROXY"]).toBe("http://127.0.0.1:3128");
-    expect(process.env["GLOBAL_AGENT_HTTP_PROXY"]).toBe("http://127.0.0.1:3128");
-    expect(process.env["GLOBAL_AGENT_HTTPS_PROXY"]).toBe("http://127.0.0.1:3128");
-    expect(process.env["GLOBAL_AGENT_FORCE_GLOBAL_AGENT"]).toBe("true");
-    expect(process.env["OPENCLAW_PROXY_ACTIVE"]).toBe("1");
+  it("loads inherited HTTPS proxy CA trust for child routing", () => {
+    const caFile = writeTempCa("inherited-https-proxy-ca");
+    inheritProxy("https://proxy.example:8443", caFile);
+    expect(process.env["NO_PROXY"]).toContain("127.0.0.1");
+    expect(process.env["no_proxy"]).toBe(process.env["NO_PROXY"]);
+    expect(getActiveManagedProxyTlsOptions()).toBeUndefined();
+    expectProxyInstall({
+      ifActive: "reuse-compatible",
+      proxyTls: { ca: "inherited-https-proxy-ca" },
+      proxyUrl: "https://proxy.example:8443",
+    });
+  });
+
+  it("enforces block mode and preserves loopback policy for child CLIs", async () => {
+    const handle = await startProxy({ proxyUrl, loopbackMode: "block" });
+    expect(process.env["OPENCLAW_PROXY_LOOPBACK_MODE"]).toBe("block");
+    expect(getActiveManagedProxyLoopbackMode()).toBe("block");
+    expectEnv({ NO_PROXY: "", no_proxy: "" });
+    expect(() => registerManagedProxyGatewayLoopbackBypass("ws://127.0.0.1:18789")).toThrow(
+      "blocked by proxy.loopbackMode",
+    );
+    await stopProxy(handle);
+    process.env["OPENCLAW_PROXY_ACTIVE"] = "1";
+    process.env["OPENCLAW_PROXY_LOOPBACK_MODE"] = "proxy";
+    expect(getActiveManagedProxyLoopbackMode()).toBe("proxy");
   });
 
   it("redacts proxy credentials before logging the active proxy URL", async () => {
-    await startProxy({
-      enabled: true,
-      proxyUrl: "http://user:pass@127.0.0.1:3128",
-    });
-
-    expect(mockLogInfo).toHaveBeenCalledWith(
-      "proxy: routing process HTTP traffic through external proxy http://127.0.0.1:3128",
-    );
-    expect(mockLogInfo).not.toHaveBeenCalledWith(expect.stringContaining("user:pass"));
+    const authenticatedUrl = new URL(proxyUrl);
+    authenticatedUrl.username = "fixture-proxy-user";
+    authenticatedUrl.password = "fixture-proxy-password";
+    await startProxy({ proxyUrl: authenticatedUrl.href });
+    expect(logInfo).toHaveBeenCalledWith(expect.stringContaining(proxyUrl));
+    const loggedMessages = vi
+      .mocked(logInfo)
+      .mock.calls.map(([message]) => message)
+      .join("\n");
+    expect(loggedMessages).not.toContain(authenticatedUrl.username);
+    expect(loggedMessages).not.toContain(authenticatedUrl.password);
   });
 
-  it("clears NO_PROXY so internal destinations do not bypass the filtering proxy", async () => {
+  it("replaces ambient NO_PROXY with only runtime loopback destinations", async () => {
     process.env["NO_PROXY"] = "127.0.0.1,localhost,corp.example.com";
     process.env["no_proxy"] = "localhost";
-    process.env["GLOBAL_AGENT_NO_PROXY"] = "localhost";
-
-    await startProxy({
-      enabled: true,
-      proxyUrl: "http://127.0.0.1:3128",
-    });
-
-    expect(process.env["no_proxy"]).toBe("");
-    expect(process.env["NO_PROXY"]).toBe("");
-    expect(process.env["GLOBAL_AGENT_NO_PROXY"]).toBe("");
+    await startProxy();
+    // Bracketed IPv6 entries make Python httpx children fail to build a client.
+    expect(process.env["NO_PROXY"]).toBe("127.0.0.1,localhost,localhost.,::1,127.0.0.0/8");
+    expect(process.env["no_proxy"]).toBe(process.env["NO_PROXY"]);
   });
 
-  it("activates undici and global-agent routing", async () => {
-    await startProxy({
-      enabled: true,
-      proxyUrl: "http://127.0.0.1:3128",
-    });
-
-    expect(mockForceResetGlobalDispatcher).toHaveBeenCalledOnce();
-    expect(mockBootstrapGlobalAgent).toHaveBeenCalledOnce();
-  });
-
-  it("restores previous proxy env and global-agent state on stop", async () => {
-    process.env["HTTP_PROXY"] = "http://previous.example.com:8080";
-    process.env["NO_PROXY"] = "corp.example.com";
-    process.env["GLOBAL_AGENT_HTTP_PROXY"] = "http://previous-global.example.com:8080";
-    process.env["GLOBAL_AGENT_HTTPS_PROXY"] = "http://previous-global.example.com:8443";
-    process.env["GLOBAL_AGENT_NO_PROXY"] = "global.corp.example.com";
-    (global as Record<string, unknown>)["GLOBAL_AGENT"] = {
-      HTTP_PROXY: "",
-      HTTPS_PROXY: "",
+  it("reuses inherited Proxyline routing and replaces it when startProxy takes ownership", async () => {
+    inheritProxy("http://127.0.0.1:3111");
+    const inheritedInstall = {
+      ifActive: "reuse-compatible",
+      proxyUrl: "http://127.0.0.1:3111",
+      undici: expect.objectContaining({ allowH2: false }),
     };
-
-    const handle = await startProxy({
-      enabled: true,
-      proxyUrl: "http://127.0.0.1:3128",
-    });
-
-    expect(handle).not.toBeNull();
-    expect(process.env["HTTP_PROXY"]).toBe("http://127.0.0.1:3128");
-    expect(process.env["NO_PROXY"]).toBe("");
-    mockForceResetGlobalDispatcher.mockClear();
-
-    await stopProxy(handle);
-
-    expect(process.env["HTTP_PROXY"]).toBe("http://previous.example.com:8080");
-    expect(process.env["NO_PROXY"]).toBe("corp.example.com");
-    expect(process.env["GLOBAL_AGENT_HTTP_PROXY"]).toBe("http://previous-global.example.com:8080");
-    expect(process.env["GLOBAL_AGENT_HTTPS_PROXY"]).toBe("http://previous-global.example.com:8443");
-    expect(process.env["GLOBAL_AGENT_NO_PROXY"]).toBe("global.corp.example.com");
-    expect(process.env["OPENCLAW_PROXY_ACTIVE"]).toBeUndefined();
-    const agent = (global as Record<string, unknown>)["GLOBAL_AGENT"] as Record<string, unknown>;
-    expect(agent["HTTP_PROXY"]).toBe("http://previous-global.example.com:8080");
-    expect(agent["HTTPS_PROXY"]).toBe("http://previous-global.example.com:8443");
-    expect(agent["NO_PROXY"]).toBe("global.corp.example.com");
-    expect(agent["forceGlobalAgent"]).toBeUndefined();
-    expect(mockForceResetGlobalDispatcher).toHaveBeenCalledOnce();
-  });
-
-  it("restores node http and https globals on stop", async () => {
-    const patchedHttpRequest = vi.fn() as unknown as typeof http.request;
-    const patchedHttpGet = vi.fn() as unknown as typeof http.get;
-    const patchedHttpsRequest = vi.fn() as unknown as typeof https.request;
-    const patchedHttpsGet = vi.fn() as unknown as typeof https.get;
-    const patchedHttpAgent = new http.Agent();
-    const patchedHttpsAgent = new https.Agent();
-    mockBootstrapGlobalAgent.mockImplementationOnce(() => {
-      http.request = patchedHttpRequest;
-      http.get = patchedHttpGet;
-      http.globalAgent = patchedHttpAgent;
-      https.request = patchedHttpsRequest;
-      https.get = patchedHttpsGet;
-      https.globalAgent = patchedHttpsAgent;
-      (global as Record<string, unknown>)["GLOBAL_AGENT"] = {
-        HTTP_PROXY: "",
-        HTTPS_PROXY: "",
-      };
-    });
-
-    const handle = await startProxy({
-      enabled: true,
-      proxyUrl: "http://127.0.0.1:3128",
-    });
-
-    expect(http.request).toBe(patchedHttpRequest);
-
-    await stopProxy(handle);
-
-    expect(http.request).toBe(originalHttpRequest);
-    expect(http.get).toBe(originalHttpGet);
-    expect(http.globalAgent).toBe(originalHttpGlobalAgent);
-    expect(https.request).toBe(originalHttpsRequest);
-    expect(https.get).toBe(originalHttpsGet);
-    expect(https.globalAgent).toBe(originalHttpsGlobalAgent);
-    expect((global as Record<string, unknown>)["GLOBAL_AGENT"]).toBeUndefined();
-  });
-
-  it("keeps process-wide proxy hooks active until the last overlapping handle stops", async () => {
-    const patchedHttpRequest = vi.fn() as unknown as typeof http.request;
-    const patchedHttpGet = vi.fn() as unknown as typeof http.get;
-    const patchedHttpsRequest = vi.fn() as unknown as typeof https.request;
-    const patchedHttpsGet = vi.fn() as unknown as typeof https.get;
-    mockBootstrapGlobalAgent.mockImplementationOnce(() => {
-      http.request = patchedHttpRequest;
-      http.get = patchedHttpGet;
-      https.request = patchedHttpsRequest;
-      https.get = patchedHttpsGet;
-      (global as Record<string, unknown>)["GLOBAL_AGENT"] = {
-        HTTP_PROXY: "",
-        HTTPS_PROXY: "",
-      };
-    });
-
-    const firstHandle = await startProxy({
-      enabled: true,
-      proxyUrl: "http://127.0.0.1:3128",
-    });
-    const secondHandle = await startProxy({
-      enabled: true,
-      proxyUrl: "http://127.0.0.1:3129",
-    });
-
-    expect(http.request).toBe(patchedHttpRequest);
-    expect(https.request).toBe(patchedHttpsRequest);
-    expect(process.env["HTTP_PROXY"]).toBe("http://127.0.0.1:3129");
-
-    await stopProxy(firstHandle);
-
-    expect(http.request).toBe(patchedHttpRequest);
-    expect(https.request).toBe(patchedHttpsRequest);
-    expect(process.env["HTTP_PROXY"]).toBe("http://127.0.0.1:3129");
-    expect(process.env["OPENCLAW_PROXY_ACTIVE"]).toBe("1");
-
-    await stopProxy(secondHandle);
-
-    expect(http.request).toBe(originalHttpRequest);
-    expect(http.get).toBe(originalHttpGet);
-    expect(https.request).toBe(originalHttpsRequest);
-    expect(https.get).toBe(originalHttpsGet);
-    expect(process.env["HTTP_PROXY"]).toBeUndefined();
-    expect(process.env["OPENCLAW_PROXY_ACTIVE"]).toBeUndefined();
-  });
-
-  it("restores env and throws when undici activation fails", async () => {
-    mockForceResetGlobalDispatcher.mockImplementationOnce(() => {
-      throw new Error("dispatcher failed");
-    });
-
-    await expect(
-      startProxy({
-        enabled: true,
-        proxyUrl: "http://127.0.0.1:3128",
-      }),
-    ).rejects.toThrow("failed to activate external proxy routing");
-
-    expect(process.env["http_proxy"]).toBeUndefined();
-    expect(process.env["GLOBAL_AGENT_FORCE_GLOBAL_AGENT"]).toBeUndefined();
-  });
-
-  it("restores env and throws when global-agent bootstrap fails", async () => {
-    mockBootstrapGlobalAgent.mockImplementationOnce(() => {
-      throw new Error("bootstrap failed");
-    });
-
-    await expect(
-      startProxy({
-        enabled: true,
-        proxyUrl: "http://127.0.0.1:3128",
-      }),
-    ).rejects.toThrow("failed to activate external proxy routing");
-
-    expect(process.env["http_proxy"]).toBeUndefined();
-    expect(process.env["GLOBAL_AGENT_FORCE_GLOBAL_AGENT"]).toBeUndefined();
-  });
-
-  it("temporarily restores the original node HTTP stack for Gateway loopback control-plane setup", async () => {
-    const patchedHttpRequest = vi.fn() as unknown as typeof http.request;
-    const patchedHttpGet = vi.fn() as unknown as typeof http.get;
-    mockBootstrapGlobalAgent.mockImplementationOnce(() => {
-      http.request = patchedHttpRequest;
-      http.get = patchedHttpGet;
-      (global as Record<string, unknown>)["GLOBAL_AGENT"] = {
-        HTTP_PROXY: "",
-        HTTPS_PROXY: "",
-      };
-    });
-
-    const handle = await startProxy({
-      enabled: true,
-      proxyUrl: "http://127.0.0.1:3128",
-    });
-
-    expect(http.request).toBe(patchedHttpRequest);
-
-    const requestDuringBypass = dangerouslyBypassManagedProxyForGatewayLoopbackControlPlane(
-      "ws://127.0.0.1:18789",
-      () => http.request,
+    expectProxyInstall(inheritedInstall);
+    expect(proxylineStopMock).not.toHaveBeenCalled();
+    const handle = await startProxy({ proxyUrl: "http://127.0.0.1:3222" });
+    expect(installGlobalProxyMock).toHaveBeenCalledTimes(2);
+    expectProxyInstall(
+      { ...inheritedInstall, ifActive: "replace", proxyUrl: "http://127.0.0.1:3222" },
+      2,
     );
-
-    expect(requestDuringBypass).toBe(originalHttpRequest);
-    expect(http.request).toBe(patchedHttpRequest);
-
+    expect(process.env["HTTP_PROXY"]).toBe("http://127.0.0.1:3222");
     await stopProxy(handle);
+    expect(proxylineStopMock).toHaveBeenCalledOnce();
+    expectEnv({ HTTP_PROXY: "http://127.0.0.1:3111", OPENCLAW_PROXY_ACTIVE: "1" });
+    expect(installGlobalProxyMock).toHaveBeenCalledTimes(3);
+    expectProxyInstall(inheritedInstall, 3);
   });
 
-  it("allows the Gateway control-plane bypass for literal loopback IPs only", () => {
-    expect(
-      dangerouslyBypassManagedProxyForGatewayLoopbackControlPlane(
-        "ws://127.0.0.1:18789",
-        () => "ok",
-      ),
-    ).toBe("ok");
-    expect(
-      dangerouslyBypassManagedProxyForGatewayLoopbackControlPlane("ws://[::1]:18789", () => "ok"),
-    ).toBe("ok");
-    expect(() =>
-      dangerouslyBypassManagedProxyForGatewayLoopbackControlPlane(
-        "ws://localhost:18789",
-        () => undefined,
-      ),
-    ).toThrow("loopback-only");
+  it.each([
+    [{ proxyUrl: "http://127.0.0.1:3129" }, "cannot activate a managed proxy"],
+    [
+      { proxyUrl, loopbackMode: "block" },
+      "cannot activate a managed proxy with a different proxy.loopbackMode",
+    ],
+  ] as const)("rejects overlapping handles: %j", async (config, message) => {
+    const firstHandle = await startProxy();
+    await expect(startProxy(config)).rejects.toThrow(message);
+    expectEnv({ HTTP_PROXY: proxyUrl, OPENCLAW_PROXY_ACTIVE: "1" });
+    await stopProxy(firstHandle);
   });
 
-  it("rejects dangerous Gateway control-plane bypass for non-loopback URLs", () => {
-    expect(() =>
-      dangerouslyBypassManagedProxyForGatewayLoopbackControlPlane(
-        "wss://gateway.example.com",
-        () => undefined,
-      ),
-    ).toThrow("loopback-only");
+  it("restores env and throws when Proxyline activation fails", async () => {
+    installGlobalProxyMock.mockImplementationOnce(() => {
+      throw new Error("install failed");
+    });
+    await expect(startProxy()).rejects.toThrow("failed to activate external proxy routing");
+    expectEnv({ http_proxy: undefined, OPENCLAW_PROXY_ACTIVE: undefined });
   });
 
   it("kill restores env synchronously during hard process exit", async () => {
     process.env["NO_PROXY"] = "corp.example.com";
-    const handle = await startProxy({
-      enabled: true,
-      proxyUrl: "http://127.0.0.1:3128",
-    });
-
-    expect(handle).not.toBeNull();
-    handle?.kill("SIGTERM");
-
-    expect(process.env["HTTP_PROXY"]).toBeUndefined();
-    expect(process.env["NO_PROXY"]).toBe("corp.example.com");
+    const handle = await startProxy();
+    handle.kill("SIGTERM");
+    expectEnv({ HTTP_PROXY: undefined, NO_PROXY: "corp.example.com" });
   });
 
-  it("stopProxy is a no-op when handle is null", async () => {
-    await expect(stopProxy(null)).resolves.toBeUndefined();
+  it("returns undefined when no managed proxy is active (bypass is a no-op)", () => {
+    expect(registerManagedProxyBrowserCdpBypass("http://127.0.0.1:18800")).toBeUndefined();
   });
 });

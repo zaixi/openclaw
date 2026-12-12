@@ -1,145 +1,98 @@
-import type { AgentRuntimePolicyConfig } from "../config/types.agents-shared.js";
+/** Resolves agent runtime metadata from model/provider policy and ACP session overlays. */
 import type { OpenClawConfig } from "../config/types.openclaw.js";
-import { normalizeAgentId } from "../routing/session-key.js";
-import { normalizeLowercaseStringOrEmpty } from "../shared/string-coerce.js";
-import { resolveAgentRuntimePolicy } from "./agent-runtime-policy.js";
-import { listAgentEntries } from "./agent-scope.js";
+import { isDefaultAgentRuntimeId, OPENCLAW_AGENT_RUNTIME_ID } from "./agent-runtime-id.js";
+import { resolveAvailableAgentHarnessPolicy } from "./harness/availability.js";
+import type { AgentRuntimePolicyScope } from "./model-runtime-policy.js";
+import { resolveDefaultModelForAgent } from "./model-selection.js";
 import {
-  normalizeEmbeddedAgentRuntime,
-  resolveEmbeddedAgentHarnessFallback,
-  type EmbeddedAgentHarnessFallback,
-  type EmbeddedAgentRuntime,
-} from "./pi-embedded-runner/runtime.js";
+  resolvePersistedSessionRuntimeId,
+  resolveSessionRuntimeOverrideForProvider,
+} from "./session-runtime-compat.js";
 
-export type AgentRuntimeMetadata = {
+type AgentRuntimeMetadata = {
   id: string;
-  fallback?: "pi" | "none";
-  source: "env" | "agent" | "defaults" | "implicit";
+  source: "implicit" | "model" | "provider" | "session" | "session-key";
 };
 
-function normalizeRuntimeValue(value: unknown): EmbeddedAgentRuntime | undefined {
-  const normalized = typeof value === "string" ? normalizeLowercaseStringOrEmpty(value) : "";
-  return normalized ? normalizeEmbeddedAgentRuntime(normalized) : undefined;
-}
+type ModelAgentRuntimeMetadataParams = {
+  cfg: OpenClawConfig;
+  provider?: string;
+  model?: string;
+  sessionKey?: string;
+  sessionEntry?: Parameters<typeof resolvePersistedSessionRuntimeId>[0];
+  /** True only when persisted ACP metadata owns the session. */
+  acpRuntime?: boolean;
+  /** Persisted ACP backend id, falling back to acpx when absent. */
+  acpBackend?: string;
+  agentHarnessRuntimeOverride?: string;
+} & (
+  | { agentId: string; agentScope?: never }
+  | {
+      agentId?: never;
+      agentScope: Extract<AgentRuntimePolicyScope["agentScope"], { kind: "prepared" }>;
+    }
+);
 
-function normalizeAgentHarnessFallback(
-  value: EmbeddedAgentHarnessFallback | undefined,
-  runtime: EmbeddedAgentRuntime,
-): EmbeddedAgentHarnessFallback {
-  if (value) {
-    return value === "none" ? "none" : "pi";
-  }
-  return runtime === "auto" ? "pi" : "none";
-}
-
-function isPluginAgentRuntime(runtime: string): boolean {
-  return runtime !== "auto" && runtime !== "pi";
-}
-
-function resolveEffectiveFallback(params: {
-  envFallback?: EmbeddedAgentHarnessFallback;
-  envRuntime?: string;
-  runtime: EmbeddedAgentRuntime;
-  agentPolicy?: AgentRuntimePolicyConfig;
-  defaultsPolicy?: AgentRuntimePolicyConfig;
-}): EmbeddedAgentHarnessFallback | undefined {
-  if (params.envFallback) {
-    return params.envFallback;
-  }
-
-  if (params.envRuntime && isPluginAgentRuntime(params.runtime)) {
-    return normalizeAgentHarnessFallback(undefined, params.runtime);
-  }
-
-  if (params.agentPolicy?.id) {
-    return normalizeAgentHarnessFallback(params.agentPolicy.fallback, params.runtime);
-  }
-
-  if (
-    params.envRuntime ||
-    params.defaultsPolicy?.id ||
-    params.agentPolicy?.fallback ||
-    params.defaultsPolicy?.fallback
-  ) {
-    return normalizeAgentHarnessFallback(
-      params.agentPolicy?.fallback ?? params.defaultsPolicy?.fallback,
-      params.runtime,
-    );
-  }
-
-  return undefined;
-}
-
-export function resolveAgentRuntimeMetadata(
-  cfg: OpenClawConfig,
-  agentId: string,
-  env: NodeJS.ProcessEnv = process.env,
+/** Resolves the runtime id/source that should be reported for a model-backed agent session. */
+export function resolveModelAgentRuntimeMetadata(
+  params: ModelAgentRuntimeMetadataParams,
 ): AgentRuntimeMetadata {
-  const envFallback = resolveEmbeddedAgentHarnessFallback(env);
-  const envRuntime = normalizeRuntimeValue(env.OPENCLAW_AGENT_RUNTIME);
-  const normalizedAgentId = normalizeAgentId(agentId);
-  const agentEntry = listAgentEntries(cfg).find(
-    (entry) => normalizeAgentId(entry.id) === normalizedAgentId,
-  );
-  const agentPolicy = resolveAgentRuntimePolicy(agentEntry);
-  const defaultsPolicy = resolveAgentRuntimePolicy(cfg.agents?.defaults);
-
-  if (envRuntime) {
-    return {
-      id: envRuntime,
-      fallback: resolveEffectiveFallback({
-        envFallback,
-        envRuntime,
-        runtime: envRuntime,
-        agentPolicy,
-        defaultsPolicy,
-      }),
-      source: "env",
-    };
+  // Persisted ACP ownership is authoritative; configured policy cannot change it.
+  if (params.acpRuntime === true) {
+    return { id: params.acpBackend || "acpx", source: "session-key" };
   }
-
-  const agentRuntime = normalizeRuntimeValue(agentPolicy?.id);
-  if (agentRuntime) {
-    return {
-      id: agentRuntime,
-      fallback: resolveEffectiveFallback({
-        envFallback,
-        runtime: agentRuntime,
-        agentPolicy,
-        defaultsPolicy,
-      }),
-      source: envFallback ? "env" : "agent",
-    };
+  const persistedRuntimeId = resolvePersistedSessionRuntimeId(params.sessionEntry);
+  if (persistedRuntimeId && !isDefaultAgentRuntimeId(persistedRuntimeId)) {
+    return { id: persistedRuntimeId, source: "session" };
   }
-
-  const defaultsRuntime = normalizeRuntimeValue(defaultsPolicy?.id);
-  if (defaultsRuntime) {
-    return {
-      id: defaultsRuntime,
-      fallback: resolveEffectiveFallback({
-        envFallback,
-        runtime: defaultsRuntime,
-        agentPolicy,
-        defaultsPolicy,
-      }),
-      source: envFallback ? "env" : agentPolicy?.fallback ? "agent" : "defaults",
-    };
+  const agentId = params.agentScope ? params.agentScope.agentId : params.agentId;
+  const resolved =
+    params.provider && params.model
+      ? { provider: params.provider, model: params.model }
+      : resolveDefaultModelForAgent({ cfg: params.cfg, agentId });
+  if (!resolved) {
+    // No model selects no plugin harness; the built-in runtime owns the missing-model error.
+    return { id: OPENCLAW_AGENT_RUNTIME_ID, source: "implicit" };
   }
-
+  const policy = resolveAvailableAgentHarnessPolicy({
+    ...params,
+    mode: "projection",
+    provider: resolved.provider,
+    modelId: resolved.model,
+    config: params.cfg,
+    sessionKey: params.sessionKey,
+    agentHarnessRuntimeOverride: params.agentHarnessRuntimeOverride,
+  });
   return {
-    id: "pi",
-    fallback: resolveEffectiveFallback({
-      envFallback,
-      runtime: "pi",
-      agentPolicy,
-      defaultsPolicy,
-    }),
-    source: envFallback
-      ? "env"
-      : agentPolicy?.fallback
-        ? "agent"
-        : defaultsPolicy?.fallback
-          ? "defaults"
-          : "implicit",
+    id: policy.runtime,
+    source: policy.runtimeSource ?? "implicit",
+  };
+}
+
+/** Resolves the runtime selected for the next turn, excluding historical producer metadata. */
+export function resolveCurrentSessionAgentRuntimeMetadata(
+  params: ModelAgentRuntimeMetadataParams,
+): AgentRuntimeMetadata {
+  if (params.acpRuntime) {
+    return resolveModelAgentRuntimeMetadata(params);
+  }
+  const { sessionEntry, ...configuredParams } = params;
+  const sessionRuntime = resolveSessionRuntimeOverrideForProvider({
+    provider: params.provider,
+    entry: sessionEntry,
+    cfg: params.cfg,
+  });
+  if (!sessionRuntime) {
+    return resolveModelAgentRuntimeMetadata(configuredParams);
+  }
+  const runtime = resolveModelAgentRuntimeMetadata({
+    ...configuredParams,
+    ...(sessionEntry?.modelSelectionLocked === true
+      ? { sessionEntry }
+      : { agentHarnessRuntimeOverride: sessionRuntime }),
+  });
+  return {
+    id: runtime.id,
+    source: sessionEntry?.modelSelectionLocked === true ? "session" : "session-key",
   };
 }

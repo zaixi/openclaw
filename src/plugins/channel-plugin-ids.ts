@@ -1,22 +1,26 @@
+/** Channel presence and gateway startup plugin id helpers. */
 export {
-  hasConfiguredChannelsForReadOnlyScope,
+  hasConfiguredChannelsForReadOnlyScopeAsync,
   hasExplicitChannelConfig,
+  listAmbientOnlyConfiguredChannelIds,
   listConfiguredAnnounceChannelIdsForConfig,
   listConfiguredChannelIdsForReadOnlyScope,
+  listConfiguredChannelIdsForReadOnlyScopeAsync,
   listExplicitConfiguredChannelIdsForConfig,
   resolveConfiguredChannelPluginIds,
+  resolveConfiguredChannelPluginIdsAsync,
   resolveConfiguredChannelPresencePolicy,
   resolveDiscoverableScopedChannelPluginIds,
-  type ConfiguredChannelBlockedReason,
-  type ConfiguredChannelPresencePolicyEntry,
-  type ConfiguredChannelPresenceSource,
 } from "./channel-presence-policy.js";
 
 export {
+  collectConfiguredMemoryEmbeddingStartupProviderOwners,
+  collectRegisteredEmbeddingProviderIds,
+  collectUnregisteredConfiguredMemoryEmbeddingProviders,
   resolveChannelPluginIds,
-  resolveChannelPluginIdsFromRegistry,
-  resolveConfiguredDeferredChannelPluginIds,
-  resolveConfiguredDeferredChannelPluginIdsFromRegistry,
-  resolveGatewayStartupPluginIds,
-  resolveGatewayStartupPluginIdsFromRegistry,
+  createGatewayStartupMetadataPluginIdScope,
+  resolveGatewayStartupMetadataPluginIds,
+  loadGatewayStartupPluginPlan,
+  loadGatewayStartupPluginPlanWithMetadata,
+  resolveGatewayStartupPluginPlanFromRegistry,
 } from "./gateway-startup-plugin-ids.js";

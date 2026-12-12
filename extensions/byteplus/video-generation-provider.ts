@@ -1,175 +1,97 @@
-import { isProviderApiKeyConfigured } from "openclaw/plugin-sdk/provider-auth";
-import { resolveApiKeyForProvider } from "openclaw/plugin-sdk/provider-auth-runtime";
+import { resolveImageSourceUrl } from "openclaw/plugin-sdk/image-generation";
 import {
-  assertOkOrThrowHttpError,
+  downloadGeneratedVideoAsset,
+  resolveGeneratedMediaMaxBytes,
+} from "openclaw/plugin-sdk/media-generation-runtime";
+import { isProviderApiKeyConfiguredAsync } from "openclaw/plugin-sdk/provider-auth";
+import {
   createProviderOperationDeadline,
-  fetchWithTimeout,
-  postJsonRequest,
+  createProviderOperationTimeoutResolver,
+  pollProviderOperationJson,
+  postJsonResponse,
   resolveProviderOperationTimeoutMs,
-  resolveProviderHttpRequestConfig,
-  waitProviderOperationPollInterval,
+  resolveProviderApiKeyHttpRequestConfig,
+  sanitizeConfiguredModelProviderRequest,
 } from "openclaw/plugin-sdk/provider-http";
-import { normalizeOptionalString } from "openclaw/plugin-sdk/text-runtime";
-import type {
-  GeneratedVideoAsset,
-  VideoGenerationProvider,
-  VideoGenerationRequest,
-} from "openclaw/plugin-sdk/video-generation";
+import {
+  asSafeIntegerInRange,
+  isRecord,
+  normalizeOptionalString,
+} from "openclaw/plugin-sdk/string-coerce-runtime";
+import type { VideoGenerationProvider } from "openclaw/plugin-sdk/video-generation";
 import { BYTEPLUS_BASE_URL } from "./models.js";
 
-const DEFAULT_BYTEPLUS_VIDEO_MODEL = "seedance-1-0-lite-t2v-250428";
+const DEFAULT_BYTEPLUS_VIDEO_MODEL = "seedance-1-0-pro-250528";
 const DEFAULT_TIMEOUT_MS = 120_000;
 const POLL_INTERVAL_MS = 5_000;
 const MAX_POLL_ATTEMPTS = 120;
-
-type BytePlusTaskCreateResponse = {
-  id?: string;
-};
+const BYTEPLUS_SEED_MAX = 2_147_483_647;
+const BYTEPLUS_MIN_DURATION_SECONDS = 2;
+const BYTEPLUS_MAX_DURATION_SECONDS = 12;
 
 type BytePlusTaskResponse = {
-  id?: string;
-  model?: string;
-  status?: "running" | "failed" | "queued" | "succeeded" | "cancelled";
-  error?: {
-    code?: string;
-    message?: string;
-  };
-  content?: {
-    video_url?: string;
-    last_frame_url?: string;
-    file_url?: string;
-  };
-  duration?: number;
-  ratio?: string;
-  resolution?: string;
+  id?: unknown;
+  model?: unknown;
+  status?: unknown;
+  error?: unknown;
+  content?: unknown;
+  duration?: unknown;
+  ratio?: unknown;
+  resolution?: unknown;
 };
 
-function resolveBytePlusVideoBaseUrl(req: VideoGenerationRequest): string {
-  return (
-    normalizeOptionalString(req.cfg?.models?.providers?.byteplus?.baseUrl) ?? BYTEPLUS_BASE_URL
-  );
+function isBytePlusTaskComplete(payload: BytePlusTaskResponse): boolean {
+  const status = normalizeOptionalString(payload.status);
+  switch (status) {
+    case "running":
+    case "queued":
+      return false;
+    case "succeeded":
+      return true;
+    case "failed":
+    case "cancelled":
+      throw new Error(
+        readBytePlusErrorMessage(payload.error) || "BytePlus video generation failed",
+      );
+    case undefined:
+      throw new Error("BytePlus video status response missing task status");
+    default:
+      throw new Error(`BytePlus video status response returned unknown task status: ${status}`);
+  }
 }
 
-function toDataUrl(buffer: Buffer, mimeType: string): string {
-  return `data:${mimeType};base64,${buffer.toString("base64")}`;
-}
-
-function resolveBytePlusImageUrl(req: VideoGenerationRequest): string | undefined {
-  const input = req.inputImages?.[0];
-  if (!input) {
-    return undefined;
-  }
-  const inputUrl = normalizeOptionalString(input.url);
-  if (inputUrl) {
-    return inputUrl;
-  }
-  if (!input.buffer) {
-    throw new Error("BytePlus reference image is missing image data.");
-  }
-  return toDataUrl(input.buffer, normalizeOptionalString(input.mimeType) ?? "image/png");
-}
-
-async function pollBytePlusTask(params: {
-  taskId: string;
-  headers: Headers;
-  timeoutMs?: number;
-  baseUrl: string;
-  fetchFn: typeof fetch;
-}): Promise<BytePlusTaskResponse> {
-  const deadline = createProviderOperationDeadline({
-    timeoutMs: params.timeoutMs,
-    label: `BytePlus video generation task ${params.taskId}`,
-  });
-  for (let attempt = 0; attempt < MAX_POLL_ATTEMPTS; attempt += 1) {
-    const response = await fetchWithTimeout(
-      `${params.baseUrl}/contents/generations/tasks/${params.taskId}`,
-      {
-        method: "GET",
-        headers: params.headers,
-      },
-      resolveProviderOperationTimeoutMs({ deadline, defaultTimeoutMs: DEFAULT_TIMEOUT_MS }),
-      params.fetchFn,
-    );
-    await assertOkOrThrowHttpError(response, "BytePlus video status request failed");
-    const payload = (await response.json()) as BytePlusTaskResponse;
-    switch (normalizeOptionalString(payload.status)) {
-      case "succeeded":
-        return payload;
-      case "failed":
-      case "cancelled":
-        throw new Error(
-          normalizeOptionalString(payload.error?.message) || "BytePlus video generation failed",
-        );
-      case "queued":
-      case "running":
-      default:
-        await waitProviderOperationPollInterval({ deadline, pollIntervalMs: POLL_INTERVAL_MS });
-        break;
-    }
-  }
-  throw new Error(`BytePlus video generation task ${params.taskId} did not finish in time`);
-}
-
-async function downloadBytePlusVideo(params: {
-  url: string;
-  timeoutMs?: number;
-  fetchFn: typeof fetch;
-}): Promise<GeneratedVideoAsset> {
-  const response = await fetchWithTimeout(
-    params.url,
-    { method: "GET" },
-    params.timeoutMs ?? DEFAULT_TIMEOUT_MS,
-    params.fetchFn,
-  );
-  await assertOkOrThrowHttpError(response, "BytePlus generated video download failed");
-  const mimeType = normalizeOptionalString(response.headers.get("content-type")) ?? "video/mp4";
-  const arrayBuffer = await response.arrayBuffer();
-  return {
-    buffer: Buffer.from(arrayBuffer),
-    mimeType,
-    fileName: `video-1.${mimeType.includes("webm") ? "webm" : "mp4"}`,
-  };
+function readBytePlusErrorMessage(error: unknown): string | undefined {
+  return isRecord(error) ? normalizeOptionalString(error.message) : undefined;
 }
 
 export function buildBytePlusVideoGenerationProvider(): VideoGenerationProvider {
+  const generateCapabilities = {
+    maxVideos: 1,
+    maxDurationSeconds: 12,
+    supportsAspectRatio: true,
+    supportsResolution: true,
+    supportsAudio: true,
+    supportsWatermark: true,
+  };
+  const { maxVideos, ...imageToVideoCapabilities } = generateCapabilities;
   return {
     id: "byteplus",
     label: "BytePlus",
     defaultModel: DEFAULT_BYTEPLUS_VIDEO_MODEL,
-    models: [
-      DEFAULT_BYTEPLUS_VIDEO_MODEL,
-      "seedance-1-0-lite-i2v-250428",
-      "seedance-1-0-pro-250528",
-      "seedance-1-5-pro-251215",
-    ],
-    isConfigured: ({ agentDir }) =>
-      isProviderApiKeyConfigured({
-        provider: "byteplus",
-        agentDir,
-      }),
+    models: [DEFAULT_BYTEPLUS_VIDEO_MODEL, "seedance-1-5-pro-251215"],
+    isConfiguredAsync: (ctx) => isProviderApiKeyConfiguredAsync({ provider: "byteplus", ...ctx }),
     capabilities: {
       providerOptions: {
         seed: "number",
         draft: "boolean",
         camera_fixed: "boolean",
       },
-      generate: {
-        maxVideos: 1,
-        maxDurationSeconds: 12,
-        supportsAspectRatio: true,
-        supportsResolution: true,
-        supportsAudio: true,
-        supportsWatermark: true,
-      },
+      generate: generateCapabilities,
       imageToVideo: {
         enabled: true,
-        maxVideos: 1,
+        maxVideos,
         maxInputImages: 1,
-        maxDurationSeconds: 12,
-        supportsAspectRatio: true,
-        supportsResolution: true,
-        supportsAudio: true,
-        supportsWatermark: true,
+        ...imageToVideoCapabilities,
       },
       videoToVideo: {
         enabled: false,
@@ -179,47 +101,31 @@ export function buildBytePlusVideoGenerationProvider(): VideoGenerationProvider 
       if ((req.inputVideos?.length ?? 0) > 0) {
         throw new Error("BytePlus video generation does not support video reference inputs.");
       }
-      const auth = await resolveApiKeyForProvider({
-        provider: "byteplus",
-        cfg: req.cfg,
-        agentDir: req.agentDir,
-        store: req.authStore,
-      });
-      if (!auth.apiKey) {
-        throw new Error("BytePlus API key missing");
-      }
-
       const fetchFn = fetch;
+      const { baseUrl, allowPrivateNetwork, headers, dispatcherPolicy } =
+        await resolveProviderApiKeyHttpRequestConfig({
+          req,
+          missingApiKeyMessage: "BytePlus API key missing",
+          baseUrl: req.cfg?.models?.providers?.byteplus?.baseUrl,
+          defaultBaseUrl: BYTEPLUS_BASE_URL,
+          request: sanitizeConfiguredModelProviderRequest(
+            req.cfg?.models?.providers?.byteplus?.request,
+          ),
+          allowPrivateNetwork: false,
+          provider: "byteplus",
+          capability: "video",
+        });
       const deadline = createProviderOperationDeadline({
         timeoutMs: req.timeoutMs,
         label: "BytePlus video generation",
       });
-      const { baseUrl, allowPrivateNetwork, headers, dispatcherPolicy } =
-        resolveProviderHttpRequestConfig({
-          baseUrl: resolveBytePlusVideoBaseUrl(req),
-          defaultBaseUrl: BYTEPLUS_BASE_URL,
-          allowPrivateNetwork: false,
-          defaultHeaders: {
-            Authorization: `Bearer ${auth.apiKey}`,
-            "Content-Type": "application/json",
-          },
-          provider: "byteplus",
-          capability: "video",
-          transport: "http",
-        });
-      // Seedance 1.0 has separate T2V and I2V model IDs (e.g. seedance-1-0-lite-t2v-250428 vs
-      // seedance-1-0-lite-i2v-250428). When input images are provided with a T2V model, auto-
-      // switch to the corresponding I2V variant so the API does not reject with task_type mismatch.
-      // 1.5 Pro uses a single model ID for both modes and is unaffected by this substitution.
-      const hasInputImages = (req.inputImages?.length ?? 0) > 0;
-      const requestedModel = normalizeOptionalString(req.model) || DEFAULT_BYTEPLUS_VIDEO_MODEL;
-      const resolvedModel =
-        hasInputImages && requestedModel.includes("-t2v-")
-          ? requestedModel.replace("-t2v-", "-i2v-")
-          : requestedModel;
+      const resolvedModel = normalizeOptionalString(req.model) || DEFAULT_BYTEPLUS_VIDEO_MODEL;
 
       const content: Array<Record<string, unknown>> = [{ type: "text", text: req.prompt }];
-      const imageUrl = resolveBytePlusImageUrl(req);
+      const imageUrl = resolveImageSourceUrl(
+        req.inputImages?.[0],
+        "BytePlus reference image is missing image data.",
+      );
       if (imageUrl) {
         content.push({
           type: "image_url",
@@ -241,22 +147,27 @@ export function buildBytePlusVideoGenerationProvider(): VideoGenerationProvider 
       if (resolution) {
         body.resolution = resolution;
       }
-      if (typeof req.durationSeconds === "number" && Number.isFinite(req.durationSeconds)) {
-        body.duration = Math.max(1, Math.round(req.durationSeconds));
+      const requestedDuration = req.durationSeconds;
+      if (typeof requestedDuration === "number" && Number.isFinite(requestedDuration)) {
+        const duration = asSafeIntegerInRange(Math.round(requestedDuration), {
+          min: BYTEPLUS_MIN_DURATION_SECONDS,
+          max: BYTEPLUS_MAX_DURATION_SECONDS,
+        });
+        if (duration !== undefined) {
+          body.duration = duration;
+        }
       }
-      if (typeof req.audio === "boolean") {
+      if (req.audio !== undefined) {
         body.generate_audio = req.audio;
       }
-      if (typeof req.watermark === "boolean") {
+      if (req.watermark !== undefined) {
         body.watermark = req.watermark;
       }
 
-      // Forward declared providerOptions: seed, draft, camerafixed.
       // draft=true forces 480p resolution for faster generation.
       const opts = req.providerOptions ?? {};
-      const seed = typeof opts.seed === "number" ? opts.seed : undefined;
+      const seed = asSafeIntegerInRange(opts.seed, { min: -1, max: BYTEPLUS_SEED_MAX });
       const draft = opts.draft === true;
-      // Official JSON body field is camera_fixed (with underscore).
       const cameraFixed = typeof opts.camera_fixed === "boolean" ? opts.camera_fixed : undefined;
       if (seed != null) {
         body.seed = seed;
@@ -268,7 +179,7 @@ export function buildBytePlusVideoGenerationProvider(): VideoGenerationProvider 
         body.camera_fixed = cameraFixed;
       }
 
-      const { response, release } = await postJsonRequest({
+      const submitted = await postJsonResponse({
         url: `${baseUrl}/contents/generations/tasks`,
         headers,
         body,
@@ -279,51 +190,71 @@ export function buildBytePlusVideoGenerationProvider(): VideoGenerationProvider 
         fetchFn,
         allowPrivateNetwork,
         dispatcherPolicy,
+        errorLabel: "BytePlus video generation failed",
+        objectResponse: true,
       });
-      try {
-        await assertOkOrThrowHttpError(response, "BytePlus video generation failed");
-        const submitted = (await response.json()) as BytePlusTaskCreateResponse;
-        const taskId = normalizeOptionalString(submitted.id);
-        if (!taskId) {
-          throw new Error("BytePlus video generation response missing task id");
-        }
-        const completed = await pollBytePlusTask({
-          taskId,
-          headers,
-          timeoutMs: resolveProviderOperationTimeoutMs({
-            deadline,
-            defaultTimeoutMs: DEFAULT_TIMEOUT_MS,
-          }),
-          baseUrl,
-          fetchFn,
-        });
-        const videoUrl = normalizeOptionalString(completed.content?.video_url);
-        if (!videoUrl) {
-          throw new Error("BytePlus video generation completed without a video URL");
-        }
-        const video = await downloadBytePlusVideo({
-          url: videoUrl,
-          timeoutMs: resolveProviderOperationTimeoutMs({
-            deadline,
-            defaultTimeoutMs: DEFAULT_TIMEOUT_MS,
-          }),
-          fetchFn,
-        });
-        return {
-          videos: [video],
-          model: completed.model ?? resolvedModel,
-          metadata: {
-            taskId,
-            status: completed.status,
-            videoUrl,
-            ratio: completed.ratio,
-            resolution: completed.resolution,
-            duration: completed.duration,
-          },
-        };
-      } finally {
-        await release();
+      const taskId = normalizeOptionalString(submitted.id);
+      if (!taskId) {
+        throw new Error("BytePlus video generation response missing task id");
       }
+      const completed = await pollProviderOperationJson<BytePlusTaskResponse>({
+        url: `${baseUrl}/contents/generations/tasks/${taskId}`,
+        headers,
+        deadline: createProviderOperationDeadline({
+          timeoutMs: resolveProviderOperationTimeoutMs({
+            deadline,
+            defaultTimeoutMs: DEFAULT_TIMEOUT_MS,
+          }),
+          label: `BytePlus video generation task ${taskId}`,
+        }),
+        defaultTimeoutMs: DEFAULT_TIMEOUT_MS,
+        fetchFn,
+        maxAttempts: MAX_POLL_ATTEMPTS,
+        ssrfPolicy: { allowPrivateNetwork },
+        dispatcherPolicy,
+        pollIntervalMs: POLL_INTERVAL_MS,
+        requestFailedMessage: "BytePlus video status request failed",
+        timeoutMessage: `BytePlus video generation task ${taskId} did not finish in time`,
+        isComplete: isBytePlusTaskComplete,
+      });
+      const completedContent = completed.content;
+      if (completedContent !== undefined && !isRecord(completedContent)) {
+        throw new Error("BytePlus video generation completed with malformed content");
+      }
+      const videoUrl = normalizeOptionalString(completedContent?.video_url);
+      if (!videoUrl) {
+        throw new Error("BytePlus video generation completed without a video URL");
+      }
+      const video = await downloadGeneratedVideoAsset({
+        url: videoUrl,
+        timeoutMs: createProviderOperationTimeoutResolver({
+          deadline,
+          defaultTimeoutMs: DEFAULT_TIMEOUT_MS,
+        }),
+        defaultTimeoutMs: DEFAULT_TIMEOUT_MS,
+        fetchFn,
+        provider: "byteplus",
+        label: "BytePlus generated video download",
+        requestFailedMessage: "BytePlus generated video download failed",
+        maxBytes: resolveGeneratedMediaMaxBytes(req.cfg, "video"),
+        validateBinaryResponse: true,
+        dispatcherPolicy,
+      });
+      return {
+        videos: [video],
+        model: normalizeOptionalString(completed.model) ?? resolvedModel,
+        metadata: {
+          taskId,
+          status: normalizeOptionalString(completed.status),
+          videoUrl,
+          ratio: normalizeOptionalString(completed.ratio),
+          resolution: normalizeOptionalString(completed.resolution),
+          duration: asSafeIntegerInRange(completed.duration, {
+            min: BYTEPLUS_MIN_DURATION_SECONDS,
+            max: BYTEPLUS_MAX_DURATION_SECONDS,
+          }),
+        },
+      };
     },
   };
 }

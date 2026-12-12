@@ -1,3 +1,12 @@
+import type { ChannelCommandSource } from "openclaw/plugin-sdk/channel-inbound";
+import type { ChannelMessageSendTextContext } from "openclaw/plugin-sdk/channel-outbound";
+import type { OutboundMediaAccess } from "openclaw/plugin-sdk/media-runtime";
+import type { z } from "zod";
+import type {
+  ZalouserAccountSchema,
+  ZalouserConfigSchema,
+  ZalouserGroupConfigSchema,
+} from "./config-schema.js";
 import type { Style } from "./zca-constants.js";
 
 export type ZcaFriend = {
@@ -12,11 +21,7 @@ export type ZaloGroup = {
   memberCount?: number;
 };
 
-export type ZaloGroupMember = {
-  userId: string;
-  displayName: string;
-  avatar?: string;
-};
+export type ZaloGroupMember = ZcaFriend;
 
 export type ZaloEventMessage = {
   msgId: string;
@@ -38,6 +43,8 @@ export type ZaloInboundMessage = {
   groupName?: string;
   content: string;
   commandContent?: string;
+  commandInvocationText?: string;
+  commandSource?: ChannelCommandSource;
   timestampMs: number;
   msgId?: string;
   cliMsgId?: string;
@@ -45,21 +52,30 @@ export type ZaloInboundMessage = {
   wasExplicitlyMentioned?: boolean;
   canResolveExplicitMention?: boolean;
   implicitMention?: boolean;
+  quotedGlobalMsgId?: string;
+  quotedBody?: string;
   eventMessage?: ZaloEventMessage;
-  raw: unknown;
+  attachment?: {
+    kind: "image" | "video" | "document";
+    url: string;
+    fileName?: string;
+  };
 };
 
-export type ZcaUserInfo = {
-  userId: string;
-  displayName: string;
-  avatar?: string;
-};
+export type ZcaUserInfo = ZcaFriend;
 
-export type ZaloSendOptions = {
+export type ZaloSendHandoff = Pick<
+  ChannelMessageSendTextContext,
+  "signal" | "assertDirectAdapterHandoff" | "onPlatformSendDispatch"
+>;
+
+export type ZaloSendOptions = ZaloSendHandoff & {
+  mediaMaxBytes?: number;
   profile?: string;
   mediaUrl?: string;
   caption?: string;
   isGroup?: boolean;
+  mediaAccess?: OutboundMediaAccess;
   mediaLocalRoots?: readonly string[];
   mediaReadFile?: (filePath: string) => Promise<Buffer>;
   textMode?: "markdown" | "plain";
@@ -68,14 +84,7 @@ export type ZaloSendOptions = {
   textStyles?: Style[];
 };
 
-export type ZaloSendResult = {
-  ok: boolean;
-  messageId?: string;
-  error?: string;
-};
-
 export type ZaloGroupContext = {
-  groupId: string;
   name?: string;
   members?: string[];
 };
@@ -85,37 +94,12 @@ export type ZaloAuthStatus = {
   message: string;
 };
 
-export type ZalouserToolConfig = { allow?: string[]; deny?: string[] };
-
-export type ZalouserGroupConfig = {
-  enabled?: boolean;
-  requireMention?: boolean;
-  tools?: ZalouserToolConfig;
-};
-
-type ZalouserSharedConfig = {
-  enabled?: boolean;
-  name?: string;
-  profile?: string;
-  dangerouslyAllowNameMatching?: boolean;
-  dmPolicy?: "pairing" | "allowlist" | "open" | "disabled";
-  allowFrom?: Array<string | number>;
-  historyLimit?: number;
-  groupAllowFrom?: Array<string | number>;
-  groupPolicy?: "open" | "allowlist" | "disabled";
-  groups?: Record<string, ZalouserGroupConfig>;
-  messagePrefix?: string;
-  responsePrefix?: string;
-};
-
-export type ZalouserAccountConfig = ZalouserSharedConfig;
-
-export type ZalouserConfig = ZalouserSharedConfig & {
-  defaultAccount?: string;
-  accounts?: Record<string, ZalouserAccountConfig>;
-};
+export type ZalouserGroupConfig = z.input<typeof ZalouserGroupConfigSchema>;
+export type ZalouserAccountConfig = z.input<typeof ZalouserAccountSchema>;
+export type ZalouserConfig = z.input<typeof ZalouserConfigSchema>;
 
 export type ResolvedZalouserAccount = {
+  mediaMaxBytes?: number;
   accountId: string;
   name?: string;
   enabled: boolean;

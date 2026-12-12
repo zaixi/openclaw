@@ -1,46 +1,15 @@
-import type { OpenClawPluginApi } from "openclaw/plugin-sdk/channel-plugin-common";
 import {
   normalizeOptionalLowercaseString,
   normalizeOptionalStringifiedId,
-} from "openclaw/plugin-sdk/text-runtime";
-import { resolveDiscordAccount } from "./accounts.js";
+} from "openclaw/plugin-sdk/string-coerce-runtime";
+import { warnPluginSdkDeprecation } from "openclaw/plugin-sdk/thread-bindings-session-runtime";
 import {
-  autoBindSpawnedDiscordSubagent,
   listThreadBindingsBySessionKey,
+  listThreadBindingsBySessionKeyAsync,
+  type ThreadBindingRecord,
   type ThreadBindingTargetKind,
-  unbindThreadBindingsBySessionKey,
+  unbindThreadBindingsBySessionKeyAsync,
 } from "./monitor/thread-bindings.js";
-
-function summarizeError(err: unknown): string {
-  if (err instanceof Error) {
-    return err.message;
-  }
-  if (typeof err === "string") {
-    return err;
-  }
-  return "error";
-}
-
-type DiscordSubagentSpawningEvent = {
-  threadRequested?: boolean;
-  requester?: {
-    channel?: string;
-    accountId?: string;
-    to?: string;
-    threadId?: string | number;
-  };
-  childSessionKey: string;
-  agentId: string;
-  label?: string;
-};
-
-type DiscordSubagentEndedEvent = {
-  targetSessionKey: string;
-  accountId?: string;
-  targetKind?: ThreadBindingTargetKind;
-  reason?: string;
-  sendFarewell?: boolean;
-};
 
 type DiscordSubagentDeliveryTargetEvent = {
   expectsCompletionMessage?: boolean;
@@ -51,11 +20,6 @@ type DiscordSubagentDeliveryTargetEvent = {
     threadId?: string | number;
   };
 };
-
-type DiscordSubagentSpawningResult =
-  | { status: "ok"; threadBindingReady?: boolean }
-  | { status: "error"; error: string }
-  | undefined;
 
 type DiscordSubagentDeliveryTargetResult =
   | {
@@ -68,139 +32,83 @@ type DiscordSubagentDeliveryTargetResult =
     }
   | undefined;
 
-function normalizeThreadBindingTargetKind(raw?: string): ThreadBindingTargetKind | undefined {
-  const normalized = normalizeOptionalLowercaseString(raw);
-  if (normalized === "subagent" || normalized === "acp") {
-    return normalized;
-  }
-  return undefined;
-}
-
-function resolveThreadBindingFlags(api: OpenClawPluginApi, accountId?: string) {
-  const account = resolveDiscordAccount({
-    cfg: api.config,
-    accountId,
-  });
-  const baseThreadBindings = api.config.channels?.discord?.threadBindings;
-  const accountThreadBindings =
-    api.config.channels?.discord?.accounts?.[account.accountId]?.threadBindings;
-  return {
-    enabled:
-      accountThreadBindings?.enabled ??
-      baseThreadBindings?.enabled ??
-      api.config.session?.threadBindings?.enabled ??
-      true,
-    spawnSubagentSessions:
-      accountThreadBindings?.spawnSubagentSessions ??
-      baseThreadBindings?.spawnSubagentSessions ??
-      false,
-  };
-}
-
-export async function handleDiscordSubagentSpawning(
-  api: OpenClawPluginApi,
-  event: DiscordSubagentSpawningEvent,
-): Promise<DiscordSubagentSpawningResult> {
-  if (!event.threadRequested) {
-    return undefined;
-  }
-  const channel = normalizeOptionalLowercaseString(event.requester?.channel);
-  if (channel !== "discord") {
-    return undefined;
-  }
-  const threadBindingFlags = resolveThreadBindingFlags(api, event.requester?.accountId);
-  if (!threadBindingFlags.enabled) {
-    return {
-      status: "error" as const,
-      error:
-        "Discord thread bindings are disabled (set channels.discord.threadBindings.enabled=true to override for this account, or session.threadBindings.enabled=true globally).",
-    };
-  }
-  if (!threadBindingFlags.spawnSubagentSessions) {
-    return {
-      status: "error" as const,
-      error:
-        "Discord thread-bound subagent spawns are disabled for this account (set channels.discord.threadBindings.spawnSubagentSessions=true to enable).",
-    };
-  }
-  try {
-    const agentId = event.agentId?.trim() || "subagent";
-    const binding = await autoBindSpawnedDiscordSubagent({
-      cfg: api.config,
-      accountId: event.requester?.accountId,
-      channel: event.requester?.channel,
-      to: event.requester?.to,
-      threadId: event.requester?.threadId,
-      childSessionKey: event.childSessionKey,
-      agentId,
-      label: event.label,
-      boundBy: "system",
-    });
-    if (!binding) {
-      return {
-        status: "error" as const,
-        error:
-          "Unable to create or bind a Discord thread for this subagent session. Session mode is unavailable for this target.",
-      };
-    }
-    return { status: "ok" as const, threadBindingReady: true };
-  } catch (err) {
-    return {
-      status: "error" as const,
-      error: `Discord thread bind failed: ${summarizeError(err)}`,
-    };
-  }
-}
-
-export function handleDiscordSubagentEnded(event: DiscordSubagentEndedEvent) {
-  unbindThreadBindingsBySessionKey({
+export async function handleDiscordSubagentEnded(event: {
+  targetSessionKey: string;
+  accountId?: string;
+  targetKind?: ThreadBindingTargetKind;
+  reason?: string;
+  sendFarewell?: boolean;
+}) {
+  const targetKind = normalizeOptionalLowercaseString(event.targetKind);
+  await unbindThreadBindingsBySessionKeyAsync({
     targetSessionKey: event.targetSessionKey,
     accountId: event.accountId,
-    targetKind: normalizeThreadBindingTargetKind(event.targetKind),
+    targetKind:
+      targetKind === "subagent" || targetKind === "acp" || targetKind === "session"
+        ? targetKind
+        : undefined,
     reason: event.reason,
     sendFarewell: event.sendFarewell,
   });
 }
 
+function shouldResolveDiscordDeliveryTarget(event: DiscordSubagentDeliveryTargetEvent): boolean {
+  return Boolean(
+    event.expectsCompletionMessage &&
+    normalizeOptionalLowercaseString(event.requesterOrigin?.channel) === "discord",
+  );
+}
+
+/** @deprecated Use handleDiscordSubagentDeliveryTargetAsync; compatible through 2026-12-31, removed in the first January 2027 stable. */
 export function handleDiscordSubagentDeliveryTarget(
   event: DiscordSubagentDeliveryTargetEvent,
 ): DiscordSubagentDeliveryTargetResult {
-  if (!event.expectsCompletionMessage) {
+  warnPluginSdkDeprecation({
+    family: "conversation-bindings",
+    method: "handleDiscordSubagentDeliveryTarget",
+    replacement: "handleDiscordSubagentDeliveryTargetAsync",
+  });
+  if (!shouldResolveDiscordDeliveryTarget(event)) {
     return undefined;
   }
-  const requesterChannel = normalizeOptionalLowercaseString(event.requesterOrigin?.channel);
-  if (requesterChannel !== "discord") {
+  return resolveDiscordDeliveryTarget(
+    event,
+    listThreadBindingsBySessionKey({
+      targetSessionKey: event.childSessionKey,
+      accountId: event.requesterOrigin?.accountId?.trim() || undefined,
+      targetKind: "subagent",
+    }),
+  );
+}
+
+export async function handleDiscordSubagentDeliveryTargetAsync(
+  event: DiscordSubagentDeliveryTargetEvent,
+): Promise<DiscordSubagentDeliveryTargetResult> {
+  if (!shouldResolveDiscordDeliveryTarget(event)) {
     return undefined;
   }
-  const requesterAccountId = event.requesterOrigin?.accountId?.trim();
-  const requesterThreadId =
-    event.requesterOrigin?.threadId != null && event.requesterOrigin.threadId !== ""
-      ? (normalizeOptionalStringifiedId(event.requesterOrigin.threadId) ?? "")
-      : "";
-  const bindings = listThreadBindingsBySessionKey({
+  const bindings = await listThreadBindingsBySessionKeyAsync({
     targetSessionKey: event.childSessionKey,
-    ...(requesterAccountId ? { accountId: requesterAccountId } : {}),
+    accountId: event.requesterOrigin?.accountId?.trim() || undefined,
     targetKind: "subagent",
   });
-  if (bindings.length === 0) {
-    return undefined;
-  }
+  return resolveDiscordDeliveryTarget(event, bindings);
+}
 
-  let binding: (typeof bindings)[number] | undefined;
-  if (requesterThreadId) {
-    binding = bindings.find((entry) => {
-      if (entry.threadId !== requesterThreadId) {
-        return false;
-      }
-      if (requesterAccountId && entry.accountId !== requesterAccountId) {
-        return false;
-      }
-      return true;
-    });
-  }
-  if (!binding && bindings.length === 1) {
-    binding = bindings[0];
-  }
+function resolveDiscordDeliveryTarget(
+  event: DiscordSubagentDeliveryTargetEvent,
+  bindings: ThreadBindingRecord[],
+): DiscordSubagentDeliveryTargetResult {
+  const requesterAccountId = event.requesterOrigin?.accountId?.trim();
+  const requesterThreadId = normalizeOptionalStringifiedId(event.requesterOrigin?.threadId);
+  const binding =
+    (requesterThreadId
+      ? bindings.find(
+          (entry) =>
+            entry.threadId === requesterThreadId &&
+            (!requesterAccountId || entry.accountId === requesterAccountId),
+        )
+      : undefined) ?? (bindings.length === 1 ? bindings[0] : undefined);
   if (!binding) {
     return undefined;
   }

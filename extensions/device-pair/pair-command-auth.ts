@@ -1,46 +1,90 @@
+import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry";
+import { normalizeOptionalString } from "openclaw/plugin-sdk/string-coerce-runtime";
+
+type ResolveAuthLabelResult = {
+  label?: "token" | "password" | "trusted-proxy";
+  error?: string;
+};
+
 type PairingCommandAuthParams = {
   channel: string;
   gatewayClientScopes?: readonly string[] | null;
+  senderIsOwner?: boolean;
 };
 
-export type PairingCommandAuthState = {
-  isInternalGatewayCaller: boolean;
-  isMissingInternalPairingPrivilege: boolean;
-  approvalCallerScopes?: readonly string[];
-};
+const PAIRING_SCOPE = "operator.pairing";
+const ADMIN_SCOPE = "operator.admin";
+
+export function resolveAuthLabel(cfg: OpenClawPluginApi["config"]): ResolveAuthLabelResult {
+  const mode = cfg.gateway?.auth?.mode;
+  const token =
+    normalizeOptionalString(process.env.OPENCLAW_GATEWAY_TOKEN) ??
+    normalizeOptionalString(cfg.gateway?.auth?.token);
+  const password =
+    normalizeOptionalString(process.env.OPENCLAW_GATEWAY_PASSWORD) ??
+    normalizeOptionalString(cfg.gateway?.auth?.password);
+
+  if (mode === "token" || mode === "password") {
+    return resolveRequiredAuthLabel(mode, { token, password });
+  }
+  if (token) {
+    return { label: "token" };
+  }
+  if (password) {
+    return { label: "password" };
+  }
+  // Issuer authorization and bootstrap grants stay separate from ingress auth.
+  if (mode === "trusted-proxy") {
+    return { label: "trusted-proxy" };
+  }
+  return { error: "Gateway auth is not configured (no token or password)." };
+}
+
+function resolveRequiredAuthLabel(
+  mode: "token" | "password",
+  values: { token?: string; password?: string },
+): ResolveAuthLabelResult {
+  return values[mode]
+    ? { label: mode }
+    : { error: `Gateway auth is set to ${mode}, but no ${mode} is configured.` };
+}
 
 function isInternalGatewayPairingCaller(params: PairingCommandAuthParams): boolean {
   return params.channel === "webchat" || Array.isArray(params.gatewayClientScopes);
 }
 
-export function resolvePairingCommandAuthState(
-  params: PairingCommandAuthParams,
-): PairingCommandAuthState {
+function hasPairingPrivilege(scopes: readonly string[]): boolean {
+  return scopes.includes(PAIRING_SCOPE) || scopes.includes(ADMIN_SCOPE);
+}
+
+export function resolvePairingCommandAuthState(params: PairingCommandAuthParams) {
   const isInternalGatewayCaller = isInternalGatewayPairingCaller(params);
-  if (!isInternalGatewayCaller) {
+  if (isInternalGatewayCaller) {
+    const callerScopes = Array.isArray(params.gatewayClientScopes)
+      ? params.gatewayClientScopes
+      : [];
+    const canIssueFullAccessSetup = callerScopes.includes(ADMIN_SCOPE);
     return {
       isInternalGatewayCaller,
-      isMissingInternalPairingPrivilege: false,
-      approvalCallerScopes: undefined,
+      isMissingPairingPrivilege: !hasPairingPrivilege(callerScopes),
+      isMissingSetupHandoffPrivilege: !canIssueFullAccessSetup,
+      canIssueFullAccessSetup,
     };
   }
 
-  const approvalCallerScopes = Array.isArray(params.gatewayClientScopes)
-    ? params.gatewayClientScopes
-    : [];
-  const isMissingInternalPairingPrivilege =
-    !approvalCallerScopes.includes("operator.pairing") &&
-    !approvalCallerScopes.includes("operator.admin");
+  if (params.senderIsOwner === true) {
+    return {
+      isInternalGatewayCaller,
+      isMissingPairingPrivilege: false,
+      isMissingSetupHandoffPrivilege: false,
+      canIssueFullAccessSetup: true,
+    };
+  }
 
   return {
     isInternalGatewayCaller,
-    isMissingInternalPairingPrivilege,
-    approvalCallerScopes,
-  };
-}
-
-export function buildMissingPairingScopeReply(): { text: string } {
-  return {
-    text: "⚠️ This command requires operator.pairing for internal gateway callers.",
+    isMissingPairingPrivilege: true,
+    isMissingSetupHandoffPrivilege: true,
+    canIssueFullAccessSetup: false,
   };
 }

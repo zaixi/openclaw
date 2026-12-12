@@ -1,14 +1,13 @@
-import { describe, expect, it } from "vitest";
+import { expect, it } from "vitest";
 import { formatVoiceIngressPrompt } from "./prompt.js";
 
-describe("formatVoiceIngressPrompt", () => {
-  it("formats speaker-labeled voice input without imperative-looking prefixes", () => {
-    expect(formatVoiceIngressPrompt("hello there", "speaker-1")).toBe(
-      'Voice transcript from speaker "speaker-1":\nhello there',
-    );
-  });
-
-  it("returns the bare transcript when no speaker label exists", () => {
-    expect(formatVoiceIngressPrompt("hello there")).toBe("hello there");
-  });
+it.each([" speaker-1 ", undefined])("frames the transcript with speaker %s", (label) => {
+  const [guidance, input] = formatVoiceIngressPrompt(" hello there ", label).split("\n\n");
+  expect(guidance).toBeTruthy();
+  expect(input?.split("\n").at(-1)).toBe("hello there");
+  if (label) {
+    expect(input).toContain(JSON.stringify(label.trim()));
+  } else {
+    expect(input).toBe("hello there");
+  }
 });

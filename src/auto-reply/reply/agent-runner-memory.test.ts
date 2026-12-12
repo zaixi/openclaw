@@ -1,60 +1,214 @@
+// Tests agent runner memory flush and persisted memory context handling.
+import fsCore from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { SessionEntry } from "../../config/sessions.js";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from "vitest";
+import { makeUserMessage } from "../../../test/helpers/user-message.js";
+import {
+  getAdmittedRunDelegatedAuthority,
+  readAdmittedRunOperatorAuthority,
+  type AdmittedRunContext,
+  type PreparedAgentRunAdmission,
+} from "../../agents/admitted-run-context.js";
+import { createTestOperatorAuthority } from "../../agents/admitted-run-context.test-support.js";
+import { testing as cliBackendsTesting } from "../../agents/cli-backends.test-support.js";
+import { registerAgentHarness } from "../../agents/harness/registry.js";
+import { SessionManager } from "../../agents/sessions/session-manager.js";
+import {
+  clearRuntimeConfigSnapshot,
+  setRuntimeConfigSnapshot,
+} from "../../config/runtime-snapshot.js";
+import type { InternalSessionEntry as SessionEntry } from "../../config/sessions.js";
+import { loadSessionEntry } from "../../config/sessions/session-accessor.js";
+import { projectCompactionAccountingPatch } from "../../config/sessions/session-entry-projection.js";
+import * as transcriptAccounting from "../../config/sessions/session-transcript-accounting.js";
 import {
   clearMemoryPluginState,
-  registerMemoryFlushPlanResolver,
-} from "../../plugins/memory-state.js";
-import type { TemplateContext } from "../templating.js";
+  registerMemoryCapability,
+  type MemoryFlushPlanResolver,
+} from "../../plugins/memory-state.test-fixtures.js";
+import { createEmptyPluginRegistry } from "../../plugins/registry-empty.js";
+import { setActivePluginRegistry } from "../../plugins/runtime.js";
+import type { ReplyOperation } from "../../sessions/session-controller.js";
+import { closeOpenClawAgentDatabasesAsync } from "../../state/openclaw-agent-db.js";
+import { runMemoryFlushIfNeeded as runMemoryFlushIfNeededRaw } from "./agent-runner-memory.js";
 import {
-  runMemoryFlushIfNeeded,
-  runPreflightCompactionIfNeeded,
-  setAgentRunnerMemoryTestDeps,
-} from "./agent-runner-memory.js";
-import { createTestFollowupRun, writeTestSessionStore } from "./agent-runner.test-fixtures.js";
+  compactionConfig,
+  createFlushSessionEntry,
+  createMemoryFlushPlan,
+  createMemoryRunEntryMockImplementation,
+  modelRoutingProvenance,
+  runSelectedMemoryModel,
+  seedMemoryAccountingTranscript,
+  type EmbeddedAgentParams,
+  type ModelFallbackParams,
+} from "./agent-runner-memory.test-support.js";
+import {
+  createTestFollowupRun,
+  withTestModelContextTokens,
+  writeTestSessionStore,
+} from "./agent-runner.test-fixtures.js";
+import { createMockReplyOperation } from "./test-helpers.js";
 
-const compactEmbeddedPiSessionMock = vi.fn();
+const {
+  compactEmbeddedAgentSessionMock,
+  runEmbeddedAgentEntryMock,
+  runEmbeddedAgentMock,
+  refreshQueuedFollowupSessionMock,
+  incrementCompactionCountMock,
+  registerAgentRunContextMock,
+  clearAgentRunContextMock,
+} = vi.hoisted(() => ({
+  compactEmbeddedAgentSessionMock: vi.fn(),
+  runEmbeddedAgentEntryMock: vi.fn(),
+  runEmbeddedAgentMock: vi.fn(),
+  refreshQueuedFollowupSessionMock: vi.fn(),
+  incrementCompactionCountMock: vi.fn(),
+  registerAgentRunContextMock: vi.fn(),
+  clearAgentRunContextMock: vi.fn(),
+}));
 const runWithModelFallbackMock = vi.fn();
-const runEmbeddedPiAgentMock = vi.fn();
-const refreshQueuedFollowupSessionMock = vi.fn();
-const incrementCompactionCountMock = vi.fn();
+const ensureSelectedAgentHarnessPluginMock = vi.fn();
 
-function createReplyOperation() {
-  return {
-    abortSignal: new AbortController().signal,
-    setPhase: vi.fn(),
-    updateSessionId: vi.fn(),
-  } as never;
+vi.mock("../../agents/embedded-agent-runner/run-entry.js", () => ({
+  runEmbeddedAgentEntry: runEmbeddedAgentEntryMock,
+}));
+vi.mock("../../agents/embedded-agent.js", () => ({
+  compactEmbeddedAgentSession: compactEmbeddedAgentSessionMock,
+  runEmbeddedAgent: runEmbeddedAgentMock,
+}));
+vi.mock("./queue.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./queue.js")>()),
+  refreshQueuedFollowupSession: refreshQueuedFollowupSessionMock,
+}));
+vi.mock("./session-updates.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./session-updates.js")>()),
+  incrementCompactionCount: incrementCompactionCountMock,
+}));
+vi.mock("../../infra/agent-run-registry.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../infra/agent-run-registry.js")>()),
+  registerAgentRunContext: registerAgentRunContextMock,
+  clearAgentRunContext: clearAgentRunContextMock,
+}));
+const TEST_MAX_FLUSH_FAILURES = 3;
+
+type MemoryFlushTestParams = Parameters<typeof runMemoryFlushIfNeededRaw>[0] & {
+  modelContextTokens?: number;
+};
+
+async function runMemoryFlushIfNeeded(params: MemoryFlushTestParams) {
+  const { modelContextTokens, ...runParams } = params;
+  const cfg = withTestModelContextTokens({ ...runParams, contextTokens: modelContextTokens });
+  setRuntimeConfigSnapshot(cfg);
+  return await runMemoryFlushIfNeededRaw({ ...runParams, cfg });
+}
+
+function registerMemoryFlushPlanResolverForTest(resolver: MemoryFlushPlanResolver): void {
+  registerMemoryCapability("memory-core", { flushPlanResolver: resolver });
+}
+
+type TestReplyOperation = ReplyOperation & {
+  setPhase: ReturnType<typeof vi.fn<ReplyOperation["setPhase"]>>;
+  updateSessionId: ReturnType<typeof vi.fn<ReplyOperation["updateSessionId"]>>;
+};
+
+function createReplyOperation(): TestReplyOperation {
+  const { replyOperation } = createMockReplyOperation({ key: "test" });
+  return Object.assign(replyOperation, {
+    phase: "queued" as const,
+    setPhase: vi.fn<ReplyOperation["setPhase"]>(),
+    updateSessionId: vi.fn<ReplyOperation["updateSessionId"]>(),
+  });
+}
+
+function loadMainSessionEntry(storePath: string): SessionEntry {
+  const entry = loadSessionEntry({ storePath, sessionKey: "main" });
+  if (!entry) {
+    throw new Error("expected persisted main session entry");
+  }
+  return entry;
 }
 
 describe("runMemoryFlushIfNeeded", () => {
+  let suiteRoot = "";
+  let caseCount = 0;
   let rootDir = "";
 
+  function sessionScope(sessionKey = "main", fileName = "sessions.json") {
+    return {
+      agentId: "main",
+      sessionId: "session",
+      sessionKey,
+      storePath: path.join(rootDir, fileName),
+    };
+  }
+
+  async function runDefaultMemoryFlush(
+    sessionEntry: SessionEntry,
+    overrides: Partial<MemoryFlushTestParams> = {},
+  ) {
+    const sessionKey = overrides.sessionKey ?? "main";
+    return await runMemoryFlushIfNeeded({
+      cfg: compactionConfig({ memoryFlush: {} }),
+      followupRun: createTestFollowupRun(),
+      defaultModel: "anthropic/claude-opus-4-6",
+      modelContextTokens: 100_000,
+      resolvedVerboseLevel: "off",
+      sessionEntry,
+      sessionStore: { [sessionKey]: sessionEntry },
+      sessionKey,
+      storePath: path.join(rootDir, "sessions.json"),
+
+      replyOperation: createReplyOperation(),
+      ...overrides,
+    });
+  }
+
+  beforeAll(async () => {
+    // openclaw-temp-dir: allow removal must await the agent database drain below
+    suiteRoot = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-memory-unit-"));
+  });
+
+  afterAll(async () => {
+    // Session writes leave deferred maintenance and history Workers on each case's agent
+    // database; an open during removal recreates files and fails rmdir with ENOTEMPTY.
+    // One suite-level drain avoids paying Worker shutdown in every case.
+    await closeOpenClawAgentDatabasesAsync(suiteRoot);
+    await fs.rm(suiteRoot, { recursive: true, force: true });
+  });
+
   beforeEach(async () => {
-    rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-memory-unit-"));
-    registerMemoryFlushPlanResolver(() => ({
-      softThresholdTokens: 4_000,
-      forceFlushTranscriptBytes: 1_000_000_000,
-      reserveTokensFloor: 20_000,
-      prompt: "Pre-compaction memory flush.\nNO_REPLY",
-      systemPrompt: "Write memory to memory/YYYY-MM-DD.md.",
-      relativePath: "memory/2023-11-14.md",
-    }));
-    runWithModelFallbackMock.mockReset().mockImplementation(async ({ provider, model, run }) => ({
-      result: await run(provider, model),
-      provider,
-      model,
-      attempts: [],
-    }));
-    compactEmbeddedPiSessionMock.mockReset().mockResolvedValue({
+    rootDir = path.join(suiteRoot, `case-${++caseCount}`);
+    await fs.mkdir(rootDir);
+    registerMemoryFlushPlanResolverForTest(createMemoryFlushPlan);
+    runWithModelFallbackMock.mockReset().mockImplementation(runSelectedMemoryModel);
+    runEmbeddedAgentEntryMock.mockReset().mockImplementation(
+      createMemoryRunEntryMockImplementation({
+        runWithModelFallback: runWithModelFallbackMock,
+        ensureSelectedAgentHarnessPlugin: ensureSelectedAgentHarnessPluginMock,
+      }),
+    );
+    compactEmbeddedAgentSessionMock.mockReset().mockResolvedValue({
       ok: true,
       compacted: true,
       result: { tokensAfter: 42 },
     });
-    runEmbeddedPiAgentMock.mockReset().mockResolvedValue({ payloads: [], meta: {} });
+    runEmbeddedAgentMock.mockReset().mockResolvedValue({ payloads: [], meta: {} });
     refreshQueuedFollowupSessionMock.mockReset();
+    ensureSelectedAgentHarnessPluginMock.mockReset().mockResolvedValue(undefined);
+    registerAgentRunContextMock.mockReset();
+    clearAgentRunContextMock.mockReset();
     incrementCompactionCountMock.mockReset().mockImplementation(async (params) => {
       const sessionKey = String(params.sessionKey ?? "");
       if (!sessionKey || !params.sessionStore?.[sessionKey]) {
@@ -63,546 +217,444 @@ describe("runMemoryFlushIfNeeded", () => {
       const previous = params.sessionStore[sessionKey] as SessionEntry;
       const nextEntry: SessionEntry = {
         ...previous,
-        compactionCount: (previous.compactionCount ?? 0) + 1,
+        ...projectCompactionAccountingPatch(previous, params),
       };
-      if (typeof params.newSessionId === "string" && params.newSessionId) {
-        nextEntry.sessionId = params.newSessionId;
-        if (typeof params.newSessionFile === "string" && params.newSessionFile) {
-          nextEntry.sessionFile = params.newSessionFile;
-        } else {
-          const storePath = typeof params.storePath === "string" ? params.storePath : rootDir;
-          nextEntry.sessionFile = path.join(
-            path.dirname(storePath),
-            `${params.newSessionId}.jsonl`,
-          );
-        }
-      }
       params.sessionStore[sessionKey] = nextEntry;
       if (typeof params.storePath === "string") {
         await writeTestSessionStore(params.storePath, sessionKey, nextEntry);
       }
       return nextEntry.compactionCount;
     });
-    setAgentRunnerMemoryTestDeps({
-      compactEmbeddedPiSession: compactEmbeddedPiSessionMock as never,
-      runWithModelFallback: runWithModelFallbackMock as never,
-      runEmbeddedPiAgent: runEmbeddedPiAgentMock as never,
-      refreshQueuedFollowupSession: refreshQueuedFollowupSessionMock as never,
-      incrementCompactionCount: incrementCompactionCountMock as never,
-      registerAgentRunContext: vi.fn() as never,
-      randomUUID: () => "00000000-0000-0000-0000-000000000001",
-      now: () => 1_700_000_000_000,
-    });
   });
 
   afterEach(async () => {
-    setAgentRunnerMemoryTestDeps();
+    clearRuntimeConfigSnapshot();
+    cliBackendsTesting.resetDepsForTest();
+    setActivePluginRegistry(createEmptyPluginRegistry());
     clearMemoryPluginState();
-    await fs.rm(rootDir, { recursive: true, force: true });
   });
 
-  it("runs a memory flush turn, rotates after compaction, and persists metadata", async () => {
+  it.each([
+    ["anthropic", undefined, undefined],
+    ["anthropic", "openclaw", undefined],
+    ["acp-antigravity", undefined, "acp-antigravity"],
+    ["acp-antigravity", "openclaw", undefined],
+    ["acp-antigravity", "acp-antigravity", "acp-antigravity"],
+  ] as const)(
+    "selects a private flush on %s with explicit override %s and pin %s",
+    async (provider, override, expectedPin) => {
+      const id = "acp-antigravity";
+      registerAgentHarness(
+        {
+          id,
+          label: id,
+          supports: (candidate) => ({ supported: candidate.provider === id }),
+          runAttempt: async () => {
+            throw new Error("unexpected provider dispatch");
+          },
+        },
+        { ownerPluginId: "acpx" },
+      );
+      const entry = createFlushSessionEntry({
+        agentHarnessId: "acp-antigravity",
+        modelSelectionLocked: true,
+        agentRuntimeOverride: override,
+      });
+      await writeTestSessionStore(path.join(rootDir, "sessions.json"), "main", entry);
+      const result = await runDefaultMemoryFlush(entry, {
+        compactionPending: true,
+        cfg: {
+          ...compactionConfig({ memoryFlush: {} }),
+          plugins: { entries: { acpx: { enabled: true } } },
+        },
+        followupRun: createTestFollowupRun({ provider }),
+      });
+      expect(result.outcome).toBe("completed");
+      expect(runEmbeddedAgentMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          provider,
+          agentHarnessId: expectedPin,
+          agentHarnessRuntimeOverride: override,
+        }),
+      );
+      expect(loadMainSessionEntry(path.join(rootDir, "sessions.json")).agentHarnessId).toBe(
+        "acp-antigravity",
+      );
+    },
+  );
+
+  it.each([false, true])(
+    "reuses private memory state across fallback (overflow=%s)",
+    async (recovery) => {
+      const storePath = path.join(rootDir, "sessions.json");
+      const sessionKey = "main";
+      const sessionEntry = createFlushSessionEntry({
+        lifecycleRevision: "memory-generation",
+        ...(recovery ? { totalTokens: 10 } : {}),
+      });
+      const sessionStore = { [sessionKey]: sessionEntry };
+      await writeTestSessionStore(storePath, sessionKey, sessionEntry);
+      const primaryError = new Error("primary failed after private compaction");
+      let memorySession: SessionManager | undefined;
+      let admission: PreparedAgentRunAdmission | undefined;
+      let admittedContext: AdmittedRunContext | undefined;
+      const releaseOperatorAuthority = vi.fn();
+      const operatorAuthority = createTestOperatorAuthority({
+        profileId: "guest",
+        scopes: ["operator.write"],
+        retain: () => releaseOperatorAuthority,
+      });
+      runEmbeddedAgentMock
+        .mockImplementationOnce(async (params: EmbeddedAgentParams) => {
+          admission = params.preparedRunAdmission;
+          memorySession = params.sessionManager;
+          if (!admission || !memorySession) {
+            throw new Error("Missing private memory runtime");
+          }
+          expect(memorySession.getSessionTarget()).toBeUndefined();
+          admittedContext = await admission.admit("embedded");
+          expect(getAdmittedRunDelegatedAuthority(admittedContext)).toBeDefined();
+          expect(readAdmittedRunOperatorAuthority(admittedContext)).toMatchObject({
+            profileId: "guest",
+            scopes: ["operator.write"],
+          });
+          const retained = memorySession.appendMessage(makeUserMessage("Private retained work", 1));
+          memorySession.appendCompaction("Private summary", retained, 120);
+          throw primaryError;
+        })
+        .mockImplementationOnce(async (params: EmbeddedAgentParams) => {
+          if (!memorySession || !admission || !admittedContext) {
+            throw new Error("Missing first memory attempt");
+          }
+          expect(params.sessionManager).toBe(memorySession);
+          expect(params.preparedRunAdmission).toBe(admission);
+          expect(await admission.admit("embedded")).toBe(admittedContext);
+          expect(getAdmittedRunDelegatedAuthority(admittedContext)).toBeDefined();
+          expect(memorySession.getBranch().at(-1)).toMatchObject({
+            type: "compaction",
+            summary: "Private summary",
+          });
+          expect(loadMainSessionEntry(storePath).compactionCount).toBe(1);
+          return { payloads: [], meta: {} };
+        });
+      runWithModelFallbackMock.mockImplementationOnce(async (params: ModelFallbackParams) => {
+        await expect(
+          params.run("anthropic", "claude", {
+            modelRoutingProvenance: modelRoutingProvenance("anthropic", "claude"),
+          }),
+        ).rejects.toBe(primaryError);
+        return {
+          result: await params.run("anthropic", "fallback", {
+            modelRoutingProvenance: modelRoutingProvenance("anthropic", "claude", "fallback"),
+          }),
+          provider: "anthropic",
+          model: "fallback",
+          attempts: [],
+        };
+      });
+      const result = await runDefaultMemoryFlush(sessionEntry, {
+        recoveryContextTokenBudget: recovery ? 8_192 : undefined,
+        followupRun: {
+          ...createTestFollowupRun({
+            thinkingCatalog: [
+              { provider: "anthropic", id: "claude", input: ["text"] },
+              { provider: "anthropic", id: "fallback", input: ["text"] },
+            ],
+          }),
+          operatorAuthority,
+        },
+        sessionStore,
+        sessionKey,
+        storePath,
+      });
+      expect(result.outcome).toBe("completed");
+      expect(runEmbeddedAgentMock).toHaveBeenCalledTimes(2);
+      expect(runEmbeddedAgentMock.mock.calls[0]?.[0].disableCompactionRecovery).toBe(
+        recovery || undefined,
+      );
+      expect(incrementCompactionCountMock).not.toHaveBeenCalled();
+      expect(refreshQueuedFollowupSessionMock).not.toHaveBeenCalled();
+      expect(loadMainSessionEntry(storePath)).toMatchObject({
+        sessionId: "session",
+        lifecycleRevision: "memory-generation",
+        compactionCount: 1,
+        memoryFlush: { kind: "succeeded", compactionCount: 1 },
+      });
+      if (!admittedContext) {
+        throw new Error("Memory attempt was not admitted");
+      }
+      expect(getAdmittedRunDelegatedAuthority(admittedContext)).toBeUndefined();
+      expect(releaseOperatorAuthority).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each([
+    { label: "bounded tail", customTail: 512, newUser: false, tainted: true },
+    { label: "new user boundary", customTail: 0, newUser: true, tainted: false },
+    {
+      label: "non-owner requester",
+      customTail: 0,
+      newUser: true,
+      tainted: true,
+      senderIsOwner: false,
+    },
+  ])(
+    "accounts for usage and owner-turn taint independently across $label",
+    async ({ customTail, newUser, tainted, senderIsOwner = true }) => {
+      const scope = sessionScope("agent:main:main", "tainted-owner-session.json");
+      const { sessionKey, storePath } = scope;
+      await seedMemoryAccountingTranscript(scope, rootDir, { customTail, newUser });
+      const sessionEntry = createFlushSessionEntry({ totalTokensFresh: customTail > 0 });
+      const hostAccounting = vi.spyOn(
+        transcriptAccounting,
+        "readSessionTranscriptAccountingFromProjection",
+      );
+      onTestFinished(() => {
+        hostAccounting.mockRestore();
+      });
+
+      await runDefaultMemoryFlush(sessionEntry, {
+        followupRun: createTestFollowupRun({
+          workspaceDir: rootDir,
+          sessionId: "session",
+          sessionKey,
+          senderIsOwner,
+        }),
+        sessionKey,
+        storePath,
+      });
+
+      expect(runEmbeddedAgentMock).toHaveBeenCalledWith(
+        expect.objectContaining({ initialTurnTainted: tainted }),
+      );
+      expect(hostAccounting).not.toHaveBeenCalled();
+      if (customTail === 0) {
+        expect(loadSessionEntry({ sessionKey, storePath })?.totalTokens).toBeUndefined();
+      }
+    },
+  );
+
+  it.each([false, true])(
+    "flushes below the threshold only for a pending idle compaction (pending=%s)",
+    async (pending) => {
+      const storePath = path.join(rootDir, "sessions.json");
+      const sessionEntry = createFlushSessionEntry({ totalTokens: 20_000 });
+      await writeTestSessionStore(storePath, "main", sessionEntry);
+      const result = await runDefaultMemoryFlush(sessionEntry, {
+        storePath,
+        replyOperation: undefined,
+        ...(pending ? { compactionPending: true as const } : {}),
+      });
+      expect(result.outcome).toBe(pending ? "completed" : "skipped");
+      expect(runEmbeddedAgentMock).toHaveBeenCalledTimes(pending ? 1 : 0);
+      expect(loadMainSessionEntry(storePath).memoryFlush).toBeUndefined();
+    },
+  );
+
+  it.each([
+    { failure: "error payload", outcome: "failed", initialFailures: 0 },
+    // Caller cancellation must not consume a flush attempt.
+    { failure: "user abort", outcome: "failed", initialFailures: 0 },
+    { failure: "exhaustion", outcome: "exhausted", initialFailures: TEST_MAX_FLUSH_FAILURES - 1 },
+  ] as const)(
+    "records $failure without changing the source session",
+    async ({ failure, outcome, initialFailures }) => {
+      const storePath = path.join(rootDir, "sessions.json");
+      const sessionEntry = createFlushSessionEntry(
+        initialFailures ? { memoryFlush: { kind: "failed", failureCount: initialFailures } } : {},
+      );
+      await writeTestSessionStore(storePath, "main", sessionEntry);
+      const followupRun = createTestFollowupRun();
+      if (failure === "error payload") {
+        runEmbeddedAgentMock.mockResolvedValueOnce({
+          payloads: [
+            { text: "normal silent maintenance reply" },
+            { text: "write failed", isError: true },
+          ],
+          meta: {},
+        });
+      } else {
+        const error = new Error(failure);
+        if (failure === "user abort") {
+          error.name = "AbortError";
+        }
+        runWithModelFallbackMock.mockRejectedValueOnce(error);
+      }
+      const result = await runDefaultMemoryFlush(sessionEntry, {
+        followupRun,
+        storePath,
+        defaultModel:
+          failure === "error payload" ? "anthropic/claude-opus-4-6" : "anthropic/claude-opus-4-7",
+      });
+      expect(result.outcome).toBe(outcome);
+      expect(result.sessionEntry?.sessionId).toBe("session");
+      expect(followupRun.run.sessionId).toBe("session");
+      expect(loadMainSessionEntry(storePath)).toMatchObject({
+        sessionId: "session",
+        compactionCount: 1,
+      });
+      expect(loadMainSessionEntry(storePath).memoryFlush).toEqual(
+        failure === "user abort"
+          ? undefined
+          : failure === "exhaustion"
+            ? { kind: "succeeded", compactionCount: 1 }
+            : { kind: "failed", failureCount: 1 },
+      );
+    },
+  );
+
+  it.each<{
+    stage: string;
+    setup: (error: Error) => void | (() => void);
+  }>([
+    {
+      stage: "initial plan resolution",
+      setup: (error: Error) => {
+        const resolver = vi
+          .fn<MemoryFlushPlanResolver>()
+          .mockImplementationOnce(() => {
+            throw error;
+          })
+          .mockImplementation(createMemoryFlushPlan);
+        registerMemoryFlushPlanResolverForTest(resolver);
+      },
+    },
+    {
+      stage: "target preparation",
+      setup: (error: Error) => {
+        const originalOpen = fsCore.promises.open.bind(fsCore.promises);
+        const targetPath = path.join(rootDir, "memory/2023-11-14.md");
+        const openSpy = vi
+          .spyOn(fsCore.promises, "open")
+          .mockImplementation(async (target, flags, mode) => {
+            if (target === targetPath) {
+              openSpy.mockRestore();
+              throw error;
+            }
+            return await originalOpen(target, flags, mode);
+          });
+        return () => openSpy.mockRestore();
+      },
+    },
+  ])("records a failed $stage attempt, cleans up, and retries", async (failure) => {
     const storePath = path.join(rootDir, "sessions.json");
-    const sessionKey = "main";
-    const sessionEntry: SessionEntry = {
-      sessionId: "session",
-      updatedAt: Date.now(),
-      totalTokens: 80_000,
-      compactionCount: 1,
+    const sessionEntry = createFlushSessionEntry();
+    const sessionStore = { main: sessionEntry };
+    await writeTestSessionStore(storePath, "main", sessionEntry);
+    const message = `${failure.stage} failed`;
+    const error = new Error(message);
+    const cleanup = failure.setup(error);
+    const overrides: Partial<MemoryFlushTestParams> = {
+      followupRun: createTestFollowupRun({ workspaceDir: rootDir }),
+      sessionStore,
+      storePath,
     };
-    const sessionStore = { [sessionKey]: sessionEntry };
+
+    try {
+      const result = await runDefaultMemoryFlush(sessionEntry, overrides);
+
+      expect(result.outcome).toBe("failed");
+      expect(sessionStore.main.memoryFlush).toEqual({ kind: "failed", failureCount: 1 });
+      const persistedFailure = loadMainSessionEntry(storePath);
+      expect(persistedFailure.memoryFlush).toEqual({ kind: "failed", failureCount: 1 });
+      expect(result.sessionEntry).toEqual(persistedFailure);
+      expect(runEmbeddedAgentMock).not.toHaveBeenCalled();
+      expect(registerAgentRunContextMock).not.toHaveBeenCalled();
+      expect(clearAgentRunContextMock).not.toHaveBeenCalled();
+      const retry = await runDefaultMemoryFlush(persistedFailure, overrides);
+
+      expect(retry.outcome).toBe("completed");
+      expect(runEmbeddedAgentMock).toHaveBeenCalledOnce();
+      expect(registerAgentRunContextMock).toHaveBeenCalledTimes(1);
+      expect(clearAgentRunContextMock).toHaveBeenCalledTimes(1);
+      expect(loadMainSessionEntry(storePath).memoryFlush).toEqual({
+        kind: "succeeded",
+        compactionCount: 1,
+      });
+    } finally {
+      if (cleanup) {
+        cleanup();
+      }
+    }
+  });
+
+  it.each(["entry flag", "key after process-local state is gone"] as const)(
+    "skips incognito memory flush identified by its %s",
+    async (source) => {
+      const sessionEntry = createFlushSessionEntry(
+        source === "entry flag"
+          ? { incognito: true, sessionId: "incognito-session" }
+          : { sessionId: "rematerialized-session" },
+      );
+      const result = await runDefaultMemoryFlush(
+        sessionEntry,
+        source === "entry flag"
+          ? { followupRun: createTestFollowupRun({ workspaceDir: rootDir }) }
+          : { sessionKey: "agent:main:dashboard:incognito-deleted-memory" },
+      );
+      expect(result).toEqual({ sessionEntry, outcome: "skipped" });
+      expect(runEmbeddedAgentMock).not.toHaveBeenCalled();
+      await expect(fs.stat(path.join(rootDir, "memory/2023-11-14.md"))).rejects.toMatchObject({
+        code: "ENOENT",
+      });
+    },
+  );
+
+  it("uses the policy owner's memory-flush writability for agent:other:main", async () => {
+    const { agentId, sessionKey, runtimePolicySessionKey } = {
+      agentId: "other",
+      sessionKey: "agent:other:main",
+      runtimePolicySessionKey: "agent:main:telegram:default:direct:12345",
+    };
+
+    const sessionEntry = createFlushSessionEntry();
+
+    const result = await runDefaultMemoryFlush(sessionEntry, {
+      cfg: {
+        agents: {
+          ownership: "explicit",
+          entries: { main: {}, other: { sandbox: { workspaceAccess: "rw" } } },
+          defaults: {
+            sandbox: { mode: "all", scope: "agent", workspaceAccess: "ro" },
+            compaction: { memoryFlush: {} },
+          },
+        },
+      },
+      followupRun: createTestFollowupRun({ agentId, sessionKey, runtimePolicySessionKey }),
+      sessionKey,
+      runtimePolicySessionKey,
+      storePath: undefined,
+    });
+
+    expect(result).toEqual({ sessionEntry, outcome: "skipped" });
+    expect(runEmbeddedAgentMock).not.toHaveBeenCalled();
+  });
+
+  it("skips memory flush when a persisted sandbox requirement caps workspace access", async () => {
+    const sessionKey = "agent:main:guest";
+    const storePath = path.join(rootDir, "agents", "main", "sessions", "sessions.json");
+    const sessionEntry = createFlushSessionEntry({ sandbox: "required" });
     await writeTestSessionStore(storePath, sessionKey, sessionEntry);
 
-    runEmbeddedPiAgentMock.mockImplementationOnce(
-      async (params: {
-        onAgentEvent?: (evt: { stream: string; data: { phase: string } }) => void;
-      }) => {
-        params.onAgentEvent?.({ stream: "compaction", data: { phase: "end" } });
-        return {
-          payloads: [],
-          meta: { agentMeta: { sessionId: "session-rotated" } },
-        };
-      },
-    );
-
-    const followupRun = createTestFollowupRun();
-    const entry = await runMemoryFlushIfNeeded({
+    const result = await runDefaultMemoryFlush(sessionEntry, {
       cfg: {
+        session: { store: storePath },
         agents: {
           defaults: {
-            compaction: {
-              memoryFlush: {},
-            },
+            sandbox: { mode: "off", workspaceAccess: "rw" },
+            compaction: { memoryFlush: {} },
           },
         },
       },
-      followupRun,
-      sessionCtx: { Provider: "whatsapp" } as unknown as TemplateContext,
-      defaultModel: "anthropic/claude-opus-4-6",
-      agentCfgContextTokens: 100_000,
-      resolvedVerboseLevel: "off",
-      sessionEntry,
-      sessionStore,
+      followupRun: createTestFollowupRun({ sessionKey, workspaceDir: rootDir }),
       sessionKey,
       storePath,
-      isHeartbeat: false,
-      replyOperation: createReplyOperation(),
     });
 
-    expect(entry?.sessionId).toBe("session-rotated");
-    expect(followupRun.run.sessionId).toBe("session-rotated");
-    expect(runEmbeddedPiAgentMock).toHaveBeenCalledTimes(1);
-    const flushCall = runEmbeddedPiAgentMock.mock.calls[0]?.[0] as {
-      prompt?: string;
-      transcriptPrompt?: string;
-      memoryFlushWritePath?: string;
-      silentExpected?: boolean;
-    };
-    expect(flushCall.prompt).toContain("Pre-compaction memory flush.");
-    expect(flushCall.transcriptPrompt).toBe("");
-    expect(flushCall.memoryFlushWritePath).toMatch(/^memory\/\d{4}-\d{2}-\d{2}\.md$/);
-    expect(flushCall.silentExpected).toBe(true);
-    expect(refreshQueuedFollowupSessionMock).toHaveBeenCalledWith({
-      key: sessionKey,
-      previousSessionId: "session",
-      nextSessionId: "session-rotated",
-      nextSessionFile: expect.stringContaining("session-rotated.jsonl"),
+    expect(result).toEqual({ sessionEntry, outcome: "skipped" });
+    await expect(fs.stat(path.join(rootDir, "memory/2023-11-14.md"))).rejects.toMatchObject({
+      code: "ENOENT",
     });
-
-    const persisted = JSON.parse(await fs.readFile(storePath, "utf8")) as {
-      main: SessionEntry;
-    };
-    expect(persisted.main.sessionId).toBe("session-rotated");
-    expect(persisted.main.compactionCount).toBe(2);
-    expect(persisted.main.memoryFlushCompactionCount).toBe(2);
-    expect(persisted.main.memoryFlushAt).toBe(1_700_000_000_000);
-  });
-
-  it("runs memory flush on the configured maintenance model without active fallbacks", async () => {
-    registerMemoryFlushPlanResolver(() => ({
-      softThresholdTokens: 4_000,
-      forceFlushTranscriptBytes: 1_000_000_000,
-      reserveTokensFloor: 20_000,
-      model: "ollama/qwen3:8b",
-      prompt: "Pre-compaction memory flush.\nNO_REPLY",
-      systemPrompt: "Write memory to memory/YYYY-MM-DD.md.",
-      relativePath: "memory/2023-11-14.md",
-    }));
-    const sessionEntry: SessionEntry = {
-      sessionId: "session",
-      updatedAt: Date.now(),
-      totalTokens: 80_000,
-      compactionCount: 1,
-    };
-
-    await runMemoryFlushIfNeeded({
-      cfg: {
-        agents: {
-          defaults: {
-            model: {
-              primary: "anthropic/claude",
-              fallbacks: ["openai/gpt-5.4"],
-            },
-            compaction: {
-              memoryFlush: {
-                model: "ollama/qwen3:8b",
-              },
-            },
-          },
-        },
-      },
-      followupRun: createTestFollowupRun({ provider: "anthropic", model: "claude" }),
-      sessionCtx: { Provider: "whatsapp" } as unknown as TemplateContext,
-      defaultModel: "anthropic/claude",
-      agentCfgContextTokens: 100_000,
-      resolvedVerboseLevel: "off",
-      sessionEntry,
-      sessionStore: { main: sessionEntry },
-      sessionKey: "main",
-      isHeartbeat: false,
-      replyOperation: createReplyOperation(),
-    });
-
-    expect(runWithModelFallbackMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        provider: "ollama",
-        model: "qwen3:8b",
-        fallbacksOverride: [],
-      }),
-    );
-    expect(runEmbeddedPiAgentMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        provider: "ollama",
-        model: "qwen3:8b",
-        authProfileId: undefined,
-        authProfileIdSource: undefined,
-      }),
-    );
-  });
-
-  it("skips memory flush for CLI providers", async () => {
-    const sessionEntry: SessionEntry = {
-      sessionId: "session",
-      updatedAt: Date.now(),
-      totalTokens: 80_000,
-      compactionCount: 1,
-    };
-
-    const entry = await runMemoryFlushIfNeeded({
-      cfg: { agents: { defaults: { cliBackends: { "codex-cli": { command: "codex" } } } } },
-      followupRun: createTestFollowupRun({ provider: "codex-cli" }),
-      sessionCtx: { Provider: "whatsapp" } as unknown as TemplateContext,
-      defaultModel: "codex-cli/gpt-5.5",
-      agentCfgContextTokens: 100_000,
-      resolvedVerboseLevel: "off",
-      sessionEntry,
-      sessionStore: { main: sessionEntry },
-      sessionKey: "main",
-      isHeartbeat: false,
-      replyOperation: createReplyOperation(),
-    });
-
-    expect(entry).toBe(sessionEntry);
-    expect(runEmbeddedPiAgentMock).not.toHaveBeenCalled();
-  });
-
-  it("uses runtime policy session key when checking memory-flush sandbox writability", async () => {
-    const sessionEntry: SessionEntry = {
-      sessionId: "session",
-      updatedAt: Date.now(),
-      totalTokens: 80_000,
-      compactionCount: 1,
-    };
-
-    const entry = await runMemoryFlushIfNeeded({
-      cfg: {
-        agents: {
-          defaults: {
-            sandbox: {
-              mode: "non-main",
-              scope: "agent",
-              workspaceAccess: "ro",
-            },
-            compaction: {
-              memoryFlush: {},
-            },
-          },
-        },
-      },
-      followupRun: createTestFollowupRun({
-        sessionKey: "agent:main:main",
-        runtimePolicySessionKey: "agent:main:telegram:default:direct:12345",
-      }),
-      sessionCtx: { Provider: "telegram" } as unknown as TemplateContext,
-      defaultModel: "anthropic/claude-opus-4-6",
-      agentCfgContextTokens: 100_000,
-      resolvedVerboseLevel: "off",
-      sessionEntry,
-      sessionStore: { "agent:main:main": sessionEntry },
-      sessionKey: "agent:main:main",
-      runtimePolicySessionKey: "agent:main:telegram:default:direct:12345",
-      isHeartbeat: false,
-      replyOperation: createReplyOperation(),
-    });
-
-    expect(entry).toBe(sessionEntry);
-    expect(runEmbeddedPiAgentMock).not.toHaveBeenCalled();
-  });
-
-  it("passes runtime policy session key to preflight compaction sandbox resolution", async () => {
-    const sessionFile = path.join(rootDir, "session.jsonl");
-    await fs.writeFile(
-      sessionFile,
-      `${JSON.stringify({ message: { role: "user", content: "x".repeat(5_000) } })}\n`,
-      "utf8",
-    );
-    registerMemoryFlushPlanResolver(() => ({
-      softThresholdTokens: 1,
-      forceFlushTranscriptBytes: 1_000_000_000,
-      reserveTokensFloor: 0,
-      prompt: "Pre-compaction memory flush.\nNO_REPLY",
-      systemPrompt: "Write memory to memory/YYYY-MM-DD.md.",
-      relativePath: "memory/2023-11-14.md",
-    }));
-    const sessionEntry: SessionEntry = {
-      sessionId: "session",
-      sessionFile,
-      updatedAt: Date.now(),
-      totalTokensFresh: false,
-    };
-
-    await runPreflightCompactionIfNeeded({
-      cfg: { agents: { defaults: { compaction: { memoryFlush: {} } } } },
-      followupRun: createTestFollowupRun({
-        sessionId: "session",
-        sessionFile,
-        sessionKey: "agent:main:main",
-        runtimePolicySessionKey: "agent:main:telegram:default:direct:12345",
-      }),
-      defaultModel: "anthropic/claude-opus-4-6",
-      agentCfgContextTokens: 100,
-      sessionEntry,
-      sessionStore: { "agent:main:main": sessionEntry },
-      sessionKey: "agent:main:main",
-      runtimePolicySessionKey: "agent:main:telegram:default:direct:12345",
-      storePath: path.join(rootDir, "sessions.json"),
-      isHeartbeat: false,
-      replyOperation: createReplyOperation(),
-    });
-
-    expect(compactEmbeddedPiSessionMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        sessionKey: "agent:main:main",
-        sandboxSessionKey: "agent:main:telegram:default:direct:12345",
-      }),
-    );
-  });
-
-  it("updates the active preflight run after transcript rotation", async () => {
-    const sessionFile = path.join(rootDir, "session.jsonl");
-    const successorFile = path.join(rootDir, "session-rotated.jsonl");
-    await fs.writeFile(
-      sessionFile,
-      `${JSON.stringify({ message: { role: "user", content: "x".repeat(5_000) } })}\n`,
-      "utf8",
-    );
-    registerMemoryFlushPlanResolver(() => ({
-      softThresholdTokens: 1,
-      forceFlushTranscriptBytes: 1_000_000_000,
-      reserveTokensFloor: 0,
-      prompt: "Pre-compaction memory flush.\nNO_REPLY",
-      systemPrompt: "Write memory to memory/YYYY-MM-DD.md.",
-      relativePath: "memory/2023-11-14.md",
-    }));
-    compactEmbeddedPiSessionMock.mockResolvedValueOnce({
-      ok: true,
-      compacted: true,
-      result: {
-        tokensAfter: 42,
-        sessionId: "session-rotated",
-        sessionFile: successorFile,
-      },
-    });
-    const sessionEntry: SessionEntry = {
-      sessionId: "session",
-      sessionFile,
-      updatedAt: Date.now(),
-      totalTokensFresh: false,
-    };
-    const sessionStore = { "agent:main:main": sessionEntry };
-    const followupRun = createTestFollowupRun({
-      sessionId: "session",
-      sessionFile,
-      sessionKey: "agent:main:main",
-    });
-    const updateSessionId = vi.fn();
-    const replyOperation = {
-      abortSignal: new AbortController().signal,
-      setPhase: vi.fn(),
-      updateSessionId,
-    } as never;
-
-    const entry = await runPreflightCompactionIfNeeded({
-      cfg: { agents: { defaults: { compaction: { memoryFlush: {} } } } },
-      followupRun,
-      defaultModel: "anthropic/claude-opus-4-6",
-      agentCfgContextTokens: 100,
-      sessionEntry,
-      sessionStore,
-      sessionKey: "agent:main:main",
-      storePath: path.join(rootDir, "sessions.json"),
-      isHeartbeat: false,
-      replyOperation,
-    });
-
-    expect(entry?.sessionId).toBe("session-rotated");
-    expect(entry?.sessionFile).toBe(successorFile);
-    expect(followupRun.run.sessionId).toBe("session-rotated");
-    expect(followupRun.run.sessionFile).toBe(successorFile);
-    expect(updateSessionId).toHaveBeenCalledWith("session-rotated");
-    expect(refreshQueuedFollowupSessionMock).toHaveBeenCalledWith({
-      key: "agent:main:main",
-      previousSessionId: "session",
-      nextSessionId: "session-rotated",
-      nextSessionFile: successorFile,
-    });
-  });
-
-  it("triggers preflight compaction when the active transcript exceeds the configured byte threshold", async () => {
-    const sessionFile = path.join(rootDir, "large-session.jsonl");
-    await fs.writeFile(
-      sessionFile,
-      `${JSON.stringify({ message: { role: "user", content: "x".repeat(256) } })}\n`,
-      "utf8",
-    );
-    const sessionEntry: SessionEntry = {
-      sessionId: "session",
-      sessionFile,
-      updatedAt: Date.now(),
-      totalTokens: 10,
-      totalTokensFresh: true,
-      compactionCount: 0,
-    };
-    const sessionStore = { main: sessionEntry };
-    const replyOperation = {
-      abortSignal: new AbortController().signal,
-      setPhase: vi.fn(),
-      updateSessionId: vi.fn(),
-    };
-
-    const entry = await runPreflightCompactionIfNeeded({
-      cfg: {
-        agents: {
-          defaults: {
-            compaction: {
-              truncateAfterCompaction: true,
-              maxActiveTranscriptBytes: "10b",
-            },
-          },
-        },
-      },
-      followupRun: createTestFollowupRun({
-        sessionId: "session",
-        sessionFile,
-        sessionKey: "main",
-      }),
-      defaultModel: "anthropic/claude-opus-4-6",
-      agentCfgContextTokens: 100_000,
-      sessionEntry,
-      sessionStore,
-      sessionKey: "main",
-      storePath: path.join(rootDir, "sessions.json"),
-      isHeartbeat: false,
-      replyOperation: replyOperation as never,
-    });
-
-    expect(entry?.compactionCount).toBe(1);
-    expect(replyOperation.setPhase).toHaveBeenCalledWith("preflight_compacting");
-    const compactCall = compactEmbeddedPiSessionMock.mock.calls[0]?.[0] as {
-      currentTokenCount?: number;
-      sessionFile?: string;
-      sessionId?: string;
-      trigger?: string;
-    };
-    expect(compactCall).toEqual(
-      expect.objectContaining({
-        sessionId: "session",
-        trigger: "budget",
-        currentTokenCount: 10,
-      }),
-    );
-    expect(compactCall.sessionFile).toContain("large-session.jsonl");
-  });
-
-  it("keeps the active transcript byte threshold inactive unless transcript rotation is enabled", async () => {
-    const sessionFile = path.join(rootDir, "large-session-no-rotation.jsonl");
-    await fs.writeFile(
-      sessionFile,
-      `${JSON.stringify({ message: { role: "user", content: "x".repeat(256) } })}\n`,
-      "utf8",
-    );
-    const sessionEntry: SessionEntry = {
-      sessionId: "session",
-      sessionFile,
-      updatedAt: Date.now(),
-      totalTokens: 10,
-      totalTokensFresh: true,
-      compactionCount: 0,
-    };
-
-    const entry = await runPreflightCompactionIfNeeded({
-      cfg: {
-        agents: {
-          defaults: {
-            compaction: {
-              maxActiveTranscriptBytes: "10b",
-            },
-          },
-        },
-      },
-      followupRun: createTestFollowupRun({
-        sessionId: "session",
-        sessionFile,
-        sessionKey: "main",
-      }),
-      defaultModel: "anthropic/claude-opus-4-6",
-      agentCfgContextTokens: 100_000,
-      sessionEntry,
-      sessionStore: { main: sessionEntry },
-      sessionKey: "main",
-      isHeartbeat: false,
-      replyOperation: createReplyOperation(),
-    });
-
-    expect(entry).toBe(sessionEntry);
-    expect(compactEmbeddedPiSessionMock).not.toHaveBeenCalled();
-  });
-
-  it("uses configured prompts and stored bootstrap warning signatures", async () => {
-    const sessionEntry: SessionEntry = {
-      sessionId: "session",
-      updatedAt: Date.now(),
-      totalTokens: 80_000,
-      compactionCount: 1,
-      systemPromptReport: {
-        source: "run",
-        generatedAt: Date.now(),
-        systemPrompt: { chars: 1, projectContextChars: 0, nonProjectContextChars: 1 },
-        injectedWorkspaceFiles: [],
-        skills: { promptChars: 0, entries: [] },
-        tools: { listChars: 0, schemaChars: 0, entries: [] },
-        bootstrapTruncation: {
-          warningMode: "once",
-          warningShown: true,
-          promptWarningSignature: "sig-b",
-          warningSignaturesSeen: ["sig-a", "sig-b"],
-          truncatedFiles: 1,
-          nearLimitFiles: 0,
-          totalNearLimit: false,
-        },
-      },
-    };
-    registerMemoryFlushPlanResolver(() => ({
-      softThresholdTokens: 4_000,
-      forceFlushTranscriptBytes: 1_000_000_000,
-      reserveTokensFloor: 20_000,
-      prompt: "Write notes.\nNO_REPLY to memory/2023-11-14.md and MEMORY.md",
-      systemPrompt: "Flush memory now. NO_REPLY memory/YYYY-MM-DD.md MEMORY.md",
-      relativePath: "memory/2023-11-14.md",
-    }));
-
-    await runMemoryFlushIfNeeded({
-      cfg: { agents: { defaults: { compaction: { memoryFlush: {} } } } },
-      followupRun: createTestFollowupRun({ extraSystemPrompt: "extra system" }),
-      sessionCtx: { Provider: "whatsapp" } as unknown as TemplateContext,
-      defaultModel: "anthropic/claude-opus-4-6",
-      agentCfgContextTokens: 100_000,
-      resolvedVerboseLevel: "off",
-      sessionEntry,
-      sessionStore: { main: sessionEntry },
-      sessionKey: "main",
-      isHeartbeat: false,
-      replyOperation: createReplyOperation(),
-    });
-
-    const flushCall = runEmbeddedPiAgentMock.mock.calls[0]?.[0] as {
-      prompt?: string;
-      transcriptPrompt?: string;
-      extraSystemPrompt?: string;
-      bootstrapPromptWarningSignaturesSeen?: string[];
-      bootstrapPromptWarningSignature?: string;
-      memoryFlushWritePath?: string;
-      silentExpected?: boolean;
-    };
-    expect(flushCall.prompt).toContain("Write notes.");
-    expect(flushCall.prompt).toContain("NO_REPLY");
-    expect(flushCall.prompt).toContain("MEMORY.md");
-    expect(flushCall.transcriptPrompt).toBe("");
-    expect(flushCall.extraSystemPrompt).toContain("extra system");
-    expect(flushCall.extraSystemPrompt).toContain("Flush memory now.");
-    expect(flushCall.memoryFlushWritePath).toBe("memory/2023-11-14.md");
-    expect(flushCall.silentExpected).toBe(true);
-    expect(flushCall.bootstrapPromptWarningSignaturesSeen).toEqual(["sig-a", "sig-b"]);
-    expect(flushCall.bootstrapPromptWarningSignature).toBe("sig-b");
+    expect(runEmbeddedAgentMock).not.toHaveBeenCalled();
   });
 });

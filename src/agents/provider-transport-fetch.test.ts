@@ -1,419 +1,776 @@
-import type { Model } from "@mariozechner/pi-ai";
+import { readFile } from "node:fs/promises";
+import { MAX_TIMER_TIMEOUT_MS } from "@openclaw/normalization-core/number-coercion";
 import { Stream } from "openai/streaming";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-
-const {
+import type { Model } from "openclaw/plugin-sdk/llm";
+import { describe, expect, it, vi } from "vitest";
+import { prepareModelRequestBody } from "../../packages/ai/src/transports/model-request-body.js";
+import { withinTest } from "../../test/helpers/promise.js";
+import { makeStallingStream } from "../infra/http-body.test-support.js";
+import { SsrFBlockedError } from "../infra/net/ssrf.js";
+import { withModelTransportContext } from "../llm/model-transport-context.js";
+import { createProviderRateLimitRequest } from "../llm/provider-rate-limit.js";
+import { flushLogger, setLoggerOverride } from "../logging/logger.js";
+import { resetSecretRedactionRegistryForTest } from "../logging/secret-redaction-registry.test-support.js";
+import { createDiagnosticLogRecordCapture } from "../logging/test-helpers/diagnostic-log-capture.js";
+import { mintSecretSentinel } from "../secrets/sentinel.js";
+import { createDeferredCore } from "../shared/deferred.js";
+import { withTestDir } from "../test-helpers/temp-dir.js";
+import {
+  buildGuardedModelFetch,
+  buildProviderRequestDispatcherPolicyMock,
+  ensureModelProviderLocalServiceMock,
   fetchWithSsrFGuardMock,
-  mergeModelProviderRequestOverridesMock,
+  installProviderTransportFetchTestHooks,
+  latestGuardedFetchParams,
+  managedStreamCleanupRegistrations,
   resolveProviderRequestPolicyConfigMock,
-} = vi.hoisted(() => ({
-  fetchWithSsrFGuardMock: vi.fn(),
-  mergeModelProviderRequestOverridesMock: vi.fn((current, overrides) => ({
-    ...current,
-    ...overrides,
-  })),
-  resolveProviderRequestPolicyConfigMock: vi.fn(() => ({ allowPrivateNetwork: false })),
-}));
+  shouldUseEnvHttpProxyForUrlMock,
+} from "./provider-transport-fetch.test-harness.js";
+import { makeAgentAssistantMessage } from "./test-helpers/agent-message-fixtures.js";
+import { makeProviderModelFixture } from "./test-helpers/provider-model-fixture.js";
 
-vi.mock("../infra/net/fetch-guard.js", () => ({
-  fetchWithSsrFGuard: fetchWithSsrFGuardMock,
-}));
+const model = makeProviderModelFixture<"openai-responses">({
+  id: "fixture-model",
+  provider: "openrouter",
+  api: "openai-responses",
+  baseUrl: "https://openrouter.ai/api/v1",
+});
+const streaming: RequestInit = {
+  method: "POST",
+  headers: { "content-type": "application/json" },
+  body: '{"stream":true}',
+};
+const localModel = { ...model, provider: "local", baseUrl: "http://127.0.0.1:18000/v1" };
+const privateOrigin = "http://10.0.0.5:1234";
+const nat64Origin = "http://[64:ff9b:1::8.8.8.8]:1234";
 
-vi.mock("./provider-request-config.js", () => ({
-  buildProviderRequestDispatcherPolicy: vi.fn(() => ({ mode: "direct" })),
-  getModelProviderRequestTransport: vi.fn(() => undefined),
-  mergeModelProviderRequestOverrides: mergeModelProviderRequestOverridesMock,
-  resolveProviderRequestPolicyConfig: resolveProviderRequestPolicyConfigMock,
-}));
+function mockResponse(
+  response: Response,
+  release = vi.fn(async () => {}),
+  refreshTimeout?: () => void,
+) {
+  fetchWithSsrFGuardMock.mockResolvedValue({
+    response,
+    finalUrl: `${model.baseUrl}/responses`,
+    release,
+    refreshTimeout,
+  });
+  return release;
+}
+
+function mockStream(
+  chunks: (string | Uint8Array)[],
+  contentType?: string,
+  options: Parameters<typeof responseStream>[1] = {},
+  refreshTimeout?: () => void,
+) {
+  const source = responseStream(chunks, options);
+  const init = contentType ? { headers: { "content-type": contentType } } : undefined;
+  const release = mockResponse(new Response(source.stream, init), undefined, refreshTimeout);
+  return { ...source, release };
+}
+
+function responseStream(
+  chunks: (string | Uint8Array)[],
+  options: { open?: boolean; cancel?: (reason: unknown) => Promise<void> } = {},
+) {
+  let close!: () => void;
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      close = () => controller.close();
+      for (const chunk of chunks) {
+        controller.enqueue(typeof chunk === "string" ? new TextEncoder().encode(chunk) : chunk);
+      }
+      if (!options.open) {
+        controller.close();
+      }
+    },
+    cancel: options.cancel,
+  });
+  return { stream, close };
+}
+
+function request(
+  init: RequestInit = { method: "POST" },
+  target: Model = model,
+  options?: Parameters<typeof buildGuardedModelFetch>[2],
+) {
+  return buildGuardedModelFetch(target, undefined, options)(`${target.baseUrl}/responses`, init);
+}
+
+async function parseSse(response: Response) {
+  const items: unknown[] = [];
+  for await (const item of Stream.fromSSEResponse(response, new AbortController())) {
+    items.push(item);
+  }
+  return items;
+}
+
+function observeResendFloor(apiKey: string, retryAfterMs: number) {
+  createProviderRateLimitRequest(model, { apiKey }).observe?.(
+    makeAgentAssistantMessage({
+      content: [],
+      stopReason: "error",
+      errorMessage: "Rate limit reached in organization on tokens per minute (TPM).",
+      retryAfterMs,
+    }),
+  );
+}
 
 describe("buildGuardedModelFetch", () => {
-  beforeEach(() => {
-    fetchWithSsrFGuardMock.mockReset().mockResolvedValue({
-      response: new Response("ok", { status: 200 }),
-      finalUrl: "https://api.openai.com/v1/responses",
-      release: vi.fn(async () => undefined),
-    });
-    mergeModelProviderRequestOverridesMock.mockClear();
-    resolveProviderRequestPolicyConfigMock
-      .mockClear()
-      .mockReturnValue({ allowPrivateNetwork: false });
-    delete process.env.OPENCLAW_DEBUG_PROXY_ENABLED;
-    delete process.env.OPENCLAW_DEBUG_PROXY_URL;
-    delete process.env.OPENCLAW_SDK_RETRY_MAX_WAIT_SECONDS;
-  });
+  installProviderTransportFetchTestHooks();
 
-  afterEach(() => {
-    delete process.env.OPENCLAW_SDK_RETRY_MAX_WAIT_SECONDS;
-  });
+  it.each([
+    { limit: "retry-cap", maxRetryDelayMs: 50_000, timeoutMs: undefined, fetchTimeout: undefined },
+    { limit: "SDK-timeout", maxRetryDelayMs: 0, timeoutMs: 30_000, fetchTimeout: undefined },
+    {
+      limit: "transport-timeout",
+      maxRetryDelayMs: 120_000,
+      timeoutMs: undefined,
+      fetchTimeout: 10_000,
+    },
+  ])(
+    "sends as before when the shared floor exceeds the $limit",
+    async ({ limit, maxRetryDelayMs, timeoutMs, fetchTimeout }) => {
+      const apiKey = "fixture-" + limit;
+      observeResendFloor(apiKey, 55_000);
+      const onRateLimitWait = vi.fn(() => () => {});
+      const send = buildGuardedModelFetch(model, fetchTimeout);
+      const response = await withModelTransportContext(
+        { requestId: limit, maxRetryDelayMs, timeoutMs, onRateLimitWait },
+        () =>
+          send(model.baseUrl + "/responses", { headers: { authorization: "Bearer " + apiKey } }),
+      );
+      expect(await response.text()).toBe("ok");
+      expect(fetchWithSsrFGuardMock).toHaveBeenCalledOnce();
+      expect(onRateLimitWait).not.toHaveBeenCalled();
+    },
+  );
 
-  it("pushes provider capture metadata into the shared guarded fetch seam", async () => {
-    const { buildGuardedModelFetch } = await import("./provider-transport-fetch.js");
-    const model = {
-      id: "gpt-5.4",
-      provider: "openai",
-      api: "openai-responses",
-      baseUrl: "https://api.openai.com/v1",
-    } as unknown as Model<"openai-responses">;
-
-    const fetcher = buildGuardedModelFetch(model);
-    await fetcher("https://api.openai.com/v1/responses", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: '{"input":"hello"}',
-    });
-
-    expect(fetchWithSsrFGuardMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        url: "https://api.openai.com/v1/responses",
-        capture: {
-          meta: {
-            provider: "openai",
-            api: "openai-responses",
-            model: "gpt-5.4",
-          },
+  it("does not send when cancelled during a permitted shared wait", async () => {
+    const apiKey = "fixture-cancel";
+    observeResendFloor(apiKey, 90_000);
+    const controller = new AbortController();
+    const stopped = vi.fn();
+    const pending = withModelTransportContext(
+      {
+        requestId: "cancel",
+        maxRetryDelayMs: 120_000,
+        onRateLimitWait: () => {
+          controller.abort(new Error("resend cancelled"));
+          return stopped;
         },
-      }),
+      },
+      () => request({ signal: controller.signal, headers: { authorization: "Bearer " + apiKey } }),
     );
+    await expect(pending).rejects.toThrow("resend cancelled");
+    expect(fetchWithSsrFGuardMock).not.toHaveBeenCalled();
+    expect(stopped).toHaveBeenCalledOnce();
   });
 
-  it("threads explicit transport timeouts into the shared guarded fetch seam", async () => {
-    const { buildGuardedModelFetch } = await import("./provider-transport-fetch.js");
-    const model = {
-      id: "gpt-5.4",
-      provider: "openai",
-      api: "openai-responses",
-      baseUrl: "https://api.openai.com/v1",
-    } as unknown as Model<"openai-responses">;
-
-    const fetcher = buildGuardedModelFetch(model, 123_456);
-    await fetcher("https://api.openai.com/v1/responses", { method: "POST" });
-
-    expect(fetchWithSsrFGuardMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        timeoutMs: 123_456,
-      }),
-    );
+  it.each([
+    ["arbitrary loopback proxy", "http://127.0.0.1:7799", undefined],
+    ["non-loopback capture endpoint", "http://openclaw-capture:fixture@proxy.test:7799", undefined],
+    ["managed mode", "http://openclaw-capture:fixture@127.0.0.1:7799", "1"],
+  ])("does not exempt %s from existing routing", async (_name, proxyUrl, managed) => {
+    vi.stubEnv("OPENCLAW_DEBUG_PROXY_ENABLED", "1");
+    vi.stubEnv("OPENCLAW_DEBUG_PROXY_REQUIRE", "1");
+    vi.stubEnv("OPENCLAW_DEBUG_PROXY_URL", proxyUrl);
+    vi.stubEnv("OPENCLAW_PROXY_ACTIVE", managed);
+    try {
+      await (await request()).text();
+      expect(resolveProviderRequestPolicyConfigMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          request: { proxy: { mode: "explicit-proxy", url: new URL(proxyUrl).origin } },
+        }),
+      );
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
-  it("threads resolved provider timeout metadata into the shared guarded fetch seam", async () => {
-    const { buildGuardedModelFetch } = await import("./provider-transport-fetch.js");
-    const model = {
-      id: "qwen3:32b",
-      provider: "ollama",
-      api: "ollama",
-      baseUrl: "http://127.0.0.1:11434",
-      requestTimeoutMs: 300_000,
-    } as unknown as Model<"ollama">;
-
-    const fetcher = buildGuardedModelFetch(model);
-    await fetcher("http://127.0.0.1:11434/api/chat", { method: "POST" });
-
-    expect(fetchWithSsrFGuardMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        timeoutMs: 300_000,
-      }),
-    );
+  it("waits for local reconciliation and releases its lease after consuming the body", async () => {
+    vi.stubEnv("OPENCLAW_DEBUG_PROXY_ENABLED", "1");
+    vi.stubEnv("OPENCLAW_DEBUG_PROXY_URL", "http://127.0.0.1:7799");
+    const entered = createDeferredCore();
+    const lease = createDeferredCore<{ release: () => void }>();
+    const release = vi.fn();
+    ensureModelProviderLocalServiceMock.mockImplementation(() => {
+      entered.resolve();
+      return lease.promise;
+    });
+    try {
+      const pending = request({ method: "POST" }, localModel);
+      await entered.promise;
+      expect(fetchWithSsrFGuardMock).not.toHaveBeenCalled();
+      lease.resolve({ release });
+      const response = await pending;
+      await expect(response.text()).resolves.toBe("ok");
+      expect(release).toHaveBeenCalledOnce();
+      expect(resolveProviderRequestPolicyConfigMock).toHaveBeenCalledWith(
+        expect.objectContaining({ request: { proxy: undefined } }),
+      );
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
-  it("does not force explicit debug proxy overrides onto plain HTTP model transports", async () => {
-    process.env.OPENCLAW_DEBUG_PROXY_ENABLED = "1";
-    process.env.OPENCLAW_DEBUG_PROXY_URL = "http://127.0.0.1:7799";
+  it.each(["guard cleanup", "fetch"])("releases the local lease on %s failure", async (stage) => {
+    const release = vi.fn();
+    const error = new Error("network down");
+    ensureModelProviderLocalServiceMock.mockResolvedValue({ release });
+    if (stage === "fetch") {
+      fetchWithSsrFGuardMock.mockRejectedValue(error);
+      await expect(request({}, localModel)).rejects.toBe(error);
+    } else {
+      const releaseGuard = mockResponse(
+        new Response("ok"),
+        vi.fn(async () => {
+          throw error;
+        }),
+      );
+      await expect((await request({}, localModel)).text()).resolves.toBe("ok");
+      expect(releaseGuard).toHaveBeenCalledOnce();
+    }
+    expect(release).toHaveBeenCalledOnce();
+  });
 
-    const { buildGuardedModelFetch } = await import("./provider-transport-fetch.js");
-    const model = {
-      id: "kimi-k2.5:cloud",
-      provider: "ollama",
-      api: "ollama-chat",
-      baseUrl: "http://127.0.0.1:11434/v1",
-    } as unknown as Model<"ollama-chat">;
-
-    const fetcher = buildGuardedModelFetch(model);
-    await fetcher("http://127.0.0.1:11434/v1/chat/completions", {
+  it.each([
+    ["caps model metadata", undefined, false, MAX_TIMER_TIMEOUT_MS],
+    ["combines an explicit timeout with caller abort", 750, true, 750],
+  ] as const)("%s for local startup and guarded fetch", async (_, timeout, caller, expected) => {
+    const target = { ...localModel, requestTimeoutMs: Number.MAX_SAFE_INTEGER };
+    const timeoutController = new AbortController();
+    const callerController = new AbortController();
+    const combinedController = new AbortController();
+    using timeoutSpy = vi.spyOn(AbortSignal, "timeout").mockReturnValue(timeoutController.signal);
+    using anySpy = vi.spyOn(AbortSignal, "any").mockReturnValue(combinedController.signal);
+    const signal = caller ? callerController.signal : undefined;
+    const response = await buildGuardedModelFetch(target, timeout)(`${target.baseUrl}/responses`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
-      body: '{"messages":[]}',
+      signal,
     });
-
-    expect(mergeModelProviderRequestOverridesMock).toHaveBeenCalledWith(undefined, {
-      proxy: undefined,
-    });
+    await response.text();
+    expect(timeoutSpy).toHaveBeenCalledExactlyOnceWith(expected);
+    expect(ensureModelProviderLocalServiceMock).toHaveBeenCalledWith(
+      target,
+      undefined,
+      caller ? combinedController.signal : timeoutController.signal,
+    );
+    expect(latestGuardedFetchParams().timeoutMs).toBe(expected);
+    expect(latestGuardedFetchParams().signal).toBe(signal);
+    if (caller) {
+      expect(anySpy).toHaveBeenCalledExactlyOnceWith([signal, timeoutController.signal]);
+    } else {
+      expect(anySpy).not.toHaveBeenCalled();
+    }
   });
 
-  it("drops event-only SSE frames before the OpenAI SDK stream parser sees them", async () => {
-    const encoder = new TextEncoder();
-    fetchWithSsrFGuardMock.mockResolvedValue({
-      response: new Response(
-        new ReadableStream({
-          start(controller) {
-            controller.enqueue(encoder.encode("event: message\n\n"));
-            controller.enqueue(encoder.encode('data: {"ok": true}\n\n'));
-            controller.close();
+  it.each([false, true])(
+    "scopes provider DNS trust with an explicit dispatcher=%s",
+    async (explicit) => {
+      const target = { ...model, provider: "openai", baseUrl: "https://api.openai.com/v1" };
+      shouldUseEnvHttpProxyForUrlMock.mockReturnValue(true);
+      const dispatcherPolicy = explicit ? { mode: "direct" as const } : undefined;
+      buildProviderRequestDispatcherPolicyMock.mockReturnValue(dispatcherPolicy);
+      await (await request({}, target)).text();
+      const params = latestGuardedFetchParams();
+      expect(params.policy).toEqual({
+        allowRfc2544BenchmarkRange: true,
+        allowIpv6UniqueLocalRange: true,
+        hostnameAllowlist: ["api.openai.com"],
+      });
+      expect(params.dispatcherPolicy).toEqual(dispatcherPolicy);
+      expect(params.mode).toBe(explicit ? undefined : "trusted_env_proxy");
+    },
+  );
+
+  it("does not extend provider DNS exemptions to another hostname", async () => {
+    const target = { ...model, provider: "openai", baseUrl: "https://api.openai.com/v1" };
+    const response = await buildGuardedModelFetch(target)("https://uploads.openai.com/v1/files", {
+      method: "POST",
+    });
+    await response.text();
+    expect(latestGuardedFetchParams().policy).toBeUndefined();
+  });
+
+  it.each([
+    ["configured origin", privateOrigin, true, false, { allowedOrigins: [privateOrigin] }],
+    ["explicit denial", privateOrigin, false, false, undefined],
+    ["different port", privateOrigin, true, false, undefined, "http://10.0.0.5:4321"],
+    ["metadata IPv4", "http://169.254.169.254", true, false, undefined],
+    ["metadata IPv6", "http://[fd00:ec2::254]", true, false, undefined],
+    ["metadata DNS", "http://metadata-server.example", true, false, undefined],
+    ["instance DNS", "http://instance-data.ec2.internal", true, false, undefined],
+    ["NAT64 opt-in", nat64Origin, true, true, { allowPrivateNetwork: true }],
+  ] as const)(
+    "limits private trust: %s",
+    async (_, base, trust, allowPrivateNetwork, expected, destination: string = base) => {
+      resolveProviderRequestPolicyConfigMock.mockReturnValue({
+        allowPrivateNetwork,
+        trustConfiguredBaseUrlOrigin: trust,
+        ...(base === privateOrigin ? { policy: { endpointClass: "custom" } } : {}),
+      });
+      const response = await buildGuardedModelFetch({ ...model, baseUrl: `${base}/v1` })(
+        `${destination}/v1/responses`,
+      );
+      await response.text();
+      expect(latestGuardedFetchParams().policy).toEqual(expected);
+    },
+  );
+
+  it("rejects implicit NAT64 trust and explains the operator opt-in", async () => {
+    resolveProviderRequestPolicyConfigMock.mockReturnValue({
+      allowPrivateNetwork: false,
+      trustConfiguredBaseUrlOrigin: true,
+    });
+    fetchWithSsrFGuardMock.mockRejectedValue(new SsrFBlockedError("Blocked address"));
+    await expect(
+      request(
+        {},
+        {
+          ...model,
+          provider: "nat64-lab",
+          baseUrl: `${nat64Origin}/v1`,
+        },
+      ),
+    ).rejects.toThrow(
+      "models.providers.nat64-lab.request.allowPrivateNetwork=true only for an operator-controlled endpoint",
+    );
+    expect(latestGuardedFetchParams().policy).toBeUndefined();
+  });
+
+  it("releases guarded fetch slots when an unsanitized stream is abandoned", async () => {
+    const { release } = mockStream(["chunk-1", "chunk-2"], undefined, { open: true });
+    const response = await request(streaming, model, { sanitizeSse: false });
+    const reader = response.body!.getReader();
+    expect((await reader.read()).done).toBe(false);
+    await managedStreamCleanupRegistrations.at(-1)!.held.finalize();
+    expect(release).toHaveBeenCalledOnce();
+    expect(managedStreamCleanupRegistrations).toHaveLength(0);
+  });
+
+  it.each([undefined, "\n", "\r\n", "\r"])("synthesizes %j JSON", async (ending) => {
+    const payload = { text: "first\nsecond 🦞", nested: { ok: true } };
+    const json = JSON.stringify(payload, null, ending ? 2 : undefined);
+    const body = ending ? json.replaceAll("\n", ending) : json;
+    mockStream([body.slice(0, 4), body.slice(4)], ending ? "application/json" : undefined);
+    const response = await request(streaming);
+    expect(response.headers.get("content-type")).toContain("text/event-stream");
+    await expect(parseSse(response)).resolves.toEqual([payload]);
+  });
+
+  it.each([undefined, "application/json; charset=utf-8"])(
+    "recognizes split SSE before EOF with content-type %s",
+    async (contentType) => {
+      const source = mockStream(["d", "ata", ': {"ok": true}\n\n'], contentType, { open: true });
+      let response: Response;
+      try {
+        // Returning before close proves sniffing does not wait for the open stream's EOF.
+        response = await request(streaming);
+        expect(response.headers.get("content-type")).toContain("text/event-stream");
+      } finally {
+        source.close();
+      }
+      await expect(parseSse(response)).resolves.toEqual([{ ok: true }]);
+    },
+  );
+
+  it("preserves non-retryable SSE error bodies for provider HTTP error parsing", async () => {
+    mockResponse(
+      new Response('{"error":{"message":"API key expired"}}', {
+        status: 400,
+        headers: { "content-type": "text/event-stream", "retry-after": "239" },
+      }),
+    );
+    const response = await request();
+    expect(response.status).toBe(400);
+    expect(response.headers.get("x-should-retry")).toBeNull();
+    await expect(response.json()).resolves.toEqual({ error: { message: "API key expired" } });
+  });
+
+  it.each(["opaque/credential", "opaque\\/credential", "\\u006fpaque/credential"])(
+    "redacts reflected JSON credential %s before formatting raw provider logs",
+    async (encodedCredential) =>
+      withTestDir({ prefix: "provider-error-log-" }, async (dir) => {
+        const logFile = `${dir}/provider.log`;
+        setLoggerOverride({ level: "info", consoleLevel: "silent", file: logFile });
+        const credential = "opaque/credential";
+        const payload = {
+          error: {
+            type: `invalid_request_error: ${credential}`,
+            code: credential,
+            // The credential straddles the formatter's message cutoff.
+            message: `Unsupported thinking field; ${"x".repeat(180)}${credential}\n${"x".repeat(800)}`,
+          },
+          request: { messages: [{ content: "unrelated prompt content" }] },
+        };
+        const body = JSON.stringify(payload).replaceAll(credential, encodedCredential);
+        mockResponse(new Response(body, { status: 400 }));
+        try {
+          const response = await request({ headers: { "X-Proxy-Auth": credential } });
+          await expect(response.json()).resolves.toEqual(payload);
+          await flushLogger();
+          const message = await readFile(logFile, "utf8");
+          expect(message).toContain("status=400");
+          expect(message).toContain("Unsupported thinking field");
+          expect(message).toContain("invalid_request_error");
+          expect(message).not.toContain("opaque");
+          expect(message).not.toContain("unrelated prompt content");
+          expect(message).not.toContain("x".repeat(500));
+        } finally {
+          setLoggerOverride(null);
+        }
+      }),
+  );
+
+  it.each(["stalled", "oversized", "HTML"])(
+    "preserves HTTP errors when their diagnostic body is %s",
+    async (kind) => {
+      const capture = createDiagnosticLogRecordCapture();
+      setLoggerOverride({ level: "info", consoleLevel: "silent" });
+      const deadline = new AbortController();
+      using timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal);
+      const body = kind === "HTML" ? "<html>private proxy page</html>" : "x".repeat(20 * 1024);
+      const source = responseStream(kind === "stalled" ? [] : [body], {
+        open: kind === "stalled",
+      });
+      const release = mockResponse(new Response(source.stream, { status: 400 }));
+      try {
+        const pending = request();
+        if (kind === "stalled") {
+          deadline.abort(new DOMException("Diagnostic deadline", "TimeoutError"));
+        }
+        const response = await pending;
+        expect(timeout).toHaveBeenCalledWith(1_000);
+        expect(response.status).toBe(400);
+        if (kind === "stalled") {
+          source.close();
+        }
+        await expect(response.text()).resolves.toBe(kind === "stalled" ? "" : body);
+        expect(release).toHaveBeenCalledOnce();
+        await capture.flush();
+        const message = capture.records.find((record) =>
+          record.message.includes("[model-fetch] response"),
+        )?.message;
+        expect(message).toContain("status=400");
+        expect(message).not.toContain("providerError=");
+      } finally {
+        capture.cleanup();
+        setLoggerOverride(null);
+      }
+    },
+  );
+
+  it("accepts a large batch of small SSE events followed by a large split event", async () => {
+    const count = 5_000;
+    const refreshTimeout = vi.fn();
+    const payload = { text: "x".repeat(70 * 1024) };
+    mockStream(
+      ['data: {"ok":true}\n\n'.repeat(count), `data: ${JSON.stringify(payload)}`, "\n\n"],
+      "text/event-stream",
+      {},
+      refreshTimeout,
+    );
+    const items = await parseSse(await request());
+    expect(items).toHaveLength(count + 1);
+    expect(items.slice(0, count)).toEqual(Array.from({ length: count }, () => ({ ok: true })));
+    expect(items.at(-1)).toEqual(payload);
+    expect(refreshTimeout).toHaveBeenCalledTimes(3);
+  });
+
+  it.for([
+    { contentType: "text/event-stream", error: /exceeded max buffer size/i },
+    { contentType: "application/json", error: /exceeded.*bytes while synthesizing SSE/i },
+  ])(
+    "reports oversized $contentType and releases resources while a clone stays unread",
+    async ({ contentType, error }, { signal }) => {
+      const upstream = new Response(makeStallingStream([new Uint8Array(17 * 1024 * 1024)]), {
+        headers: { "content-type": contentType },
+      });
+      const unreadClone = upstream.clone();
+      const release = mockResponse(upstream);
+      const reading = (await request(streaming)).text();
+      try {
+        await expect(withinTest(reading, signal)).rejects.toThrow(error);
+        expect(release).toHaveBeenCalledOnce();
+        expect(upstream.body!.locked).toBe(false);
+      } finally {
+        await unreadClone.body!.cancel();
+        await reading.catch(() => undefined);
+      }
+    },
+  );
+
+  it("returns the capped error body before guarded cleanup finishes", async () => {
+    const pendingRelease = createDeferredCore();
+    const release = mockResponse(
+      new Response(new Uint8Array(100 * 1024), { status: 429 }),
+      vi.fn(() => pendingRelease.promise),
+    );
+    try {
+      const response = await request();
+      expect(response.status).toBe(429);
+      expect(response.headers.get("x-should-retry")).toBe("false");
+      // Resolving cleanup only afterward detects a response-body/cleanup deadlock.
+      expect((await response.text()).length).toBe(64 * 1024);
+      expect(release).toHaveBeenCalledOnce();
+    } finally {
+      pendingRelease.resolve();
+    }
+  });
+
+  it("lets the SDK cancel a retryable error before consuming its whole body", async () => {
+    let bytesPulled = 0;
+    const total = 80 * 1024;
+    mockResponse(
+      new Response(
+        new ReadableStream<Uint8Array>({
+          pull(controller) {
+            if (bytesPulled < total) {
+              const chunk = new Uint8Array(8 * 1024);
+              bytesPulled += chunk.byteLength;
+              controller.enqueue(chunk);
+            } else {
+              controller.close();
+            }
           },
         }),
-        { headers: { "content-type": "text/event-stream" } },
+        { status: 503 },
       ),
-      finalUrl: "https://api.openai.com/v1/responses",
-      release: vi.fn(async () => undefined),
-    });
-
-    const { buildGuardedModelFetch } = await import("./provider-transport-fetch.js");
-    const model = {
-      id: "gpt-5.4",
-      provider: "openai",
-      api: "openai-responses",
-      baseUrl: "https://api.openai.com/v1",
-    } as unknown as Model<"openai-responses">;
-
-    const response = await buildGuardedModelFetch(model)("https://api.openai.com/v1/responses", {
-      method: "POST",
-    });
-    const items = [];
-    for await (const item of Stream.fromSSEResponse(response, new AbortController())) {
-      items.push(item);
-    }
-
-    expect(items).toEqual([{ ok: true }]);
-  });
-
-  it("drops whitespace-only SSE data frames with CRLF delimiters", async () => {
-    fetchWithSsrFGuardMock.mockResolvedValue({
-      response: new Response('event: message\r\ndata:   \r\n\r\ndata: {"ok": true}\r\n\r\n', {
-        headers: { "content-type": "text/event-stream" },
-      }),
-      finalUrl: "https://api.openai.com/v1/chat/completions",
-      release: vi.fn(async () => undefined),
-    });
-
-    const { buildGuardedModelFetch } = await import("./provider-transport-fetch.js");
-    const model = {
-      id: "gpt-5.4",
-      provider: "openai",
-      api: "openai-completions",
-      baseUrl: "https://api.openai.com/v1",
-    } as unknown as Model<"openai-completions">;
-
-    const response = await buildGuardedModelFetch(model)(
-      "https://api.openai.com/v1/chat/completions",
-      { method: "POST" },
     );
-    const items = [];
-    for await (const item of Stream.fromSSEResponse(response, new AbortController())) {
-      items.push(item);
-    }
-
-    expect(items).toEqual([{ ok: true }]);
+    const response = await request();
+    expect(response.status).toBe(503);
+    expect(response.headers.get("x-should-retry")).toBeNull();
+    await response.body!.cancel();
+    expect(bytesPulled).toBeLessThan(total);
   });
 
-  describe("long retry-after handling", () => {
-    const anthropicModel = {
-      id: "sonnet-4.6",
-      provider: "anthropic",
-      api: "anthropic-messages",
-      baseUrl: "https://api.anthropic.com/v1",
-    } as unknown as Model<"anthropic-messages">;
+  it.each([
+    { contentType: "application/json", body: '{"ok":true}' },
+    { contentType: "text/event-stream", body: 'data: {"ok":true}\n\n' },
+  ])(
+    "preserves consumer cancellation through $contentType cleanup failure",
+    async ({ contentType, body }) => {
+      const cancel = vi.fn(async () => {
+        throw new Error("upstream cancellation failed");
+      });
+      const { release } = mockStream([body], contentType, { open: true, cancel });
+      const response = await request(streaming, model, { onSseComment: vi.fn() });
+      await expect(response.body!.cancel("consumer stopped")).resolves.toBeUndefined();
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(release).toHaveBeenCalledOnce();
+    },
+  );
 
-    const openaiModel = {
-      id: "gpt-5.4",
-      provider: "openai",
-      api: "openai-responses",
-      baseUrl: "https://api.openai.com/v1",
-    } as unknown as Model<"openai-responses">;
+  it.each([
+    ["10", "30", "false"],
+    ["10s", "30", null],
+    ["0", "239", null],
+  ] as const)("applies SDK retry cap %s to 429/%s", async (cap, retryAfter, expected) => {
+    process.env.OPENCLAW_SDK_RETRY_MAX_WAIT_SECONDS = cap;
+    mockResponse(new Response(null, { status: 429, headers: { "retry-after": retryAfter } }));
+    const response = await request();
+    expect(response.status).toBe(429);
+    expect(response.headers.get("retry-after")).toBe(retryAfter);
+    expect(response.headers.get("x-should-retry")).toBe(expected);
+  });
+});
 
-    it("injects x-should-retry:false when a retryable response exceeds the default wait cap", async () => {
-      fetchWithSsrFGuardMock.mockResolvedValue({
-        response: new Response(null, {
-          status: 429,
-          headers: { "retry-after": "239" },
+describe("buildGuardedModelFetch headers", () => {
+  const headerModel = {
+    ...model,
+    provider: "openai",
+    baseUrl: "https://api.openai.com/v1",
+  };
+  const url = `${headerModel.baseUrl}/responses`;
+  const egressHeaders = () => new Headers(fetchWithSsrFGuardMock.mock.lastCall?.[0]?.init?.headers);
+
+  installProviderTransportFetchTestHooks();
+
+  it.each(["Request", "custom iterator"] as const)(
+    "resolves %s header sentinels only at egress without mutating the caller",
+    async (form) => {
+      const secret = form === "Request" ? "request-form-secret" : "iterable-header-secret";
+      const sentinel = mintSecretSentinel(secret, { label: "header-form" });
+      const header = form === "Request" ? "authorization" : "x-api-key";
+      const prefix = form === "Request" ? "Bearer " : "";
+      const original = form === "Request" ? `${prefix}${sentinel}` : "original-value";
+      const headers = new Headers({ [header]: original });
+      if (form === "custom iterator") {
+        headers[Symbol.iterator] = function* () {
+          yield [header, sentinel];
+          return undefined;
+        };
+      }
+      const headerRequest =
+        form === "Request"
+          ? new Request(url, { method: "POST", headers, body: '{"stream":true}' })
+          : undefined;
+      await (
+        await buildGuardedModelFetch(headerModel)(
+          headerRequest ?? url,
+          headerRequest ? undefined : { headers },
+        )
+      ).text();
+      expect(egressHeaders().get(header)).toBe(`${prefix}${secret}`);
+      expect(headers.get(header)).toBe(original);
+      if (headerRequest) {
+        expect(
+          new Headers(ensureModelProviderLocalServiceMock.mock.lastCall?.[1]).get(header),
+        ).toBe(original);
+        expect(headerRequest.headers.get(header)).toBe(original);
+        const init = fetchWithSsrFGuardMock.mock.lastCall?.[0]?.init;
+        expect(init.method).toBe("POST");
+        await expect(new Response(init.body).text()).resolves.toBe('{"stream":true}');
+      }
+    },
+  );
+
+  it("escapes query credentials and redacts reflected values from raw HTTP error logs", async () =>
+    withTestDir({ prefix: "provider-query-error-log-" }, async (dir) => {
+      const logFile = `${dir}/provider.log`;
+      setLoggerOverride({ level: "info", consoleLevel: "silent", file: logFile });
+      const credential = "gemini&scope=two+#%";
+      const encoded = "gemini%26scope%3Dtwo%2B%23%25";
+      const sentinel = mintSecretSentinel(credential, { label: "gemini-query" });
+      // Egress must refresh registry membership even after the mint-time entry disappears.
+      resetSecretRedactionRegistryForTest();
+      const payload = { error: { message: `Upstream rejected ${credential}; encoded ${encoded}` } };
+      mockResponse(Response.json(payload, { status: 400 }));
+      try {
+        const response = await buildGuardedModelFetch(headerModel)(`${url}?key=${sentinel}`);
+        await expect(response.json()).resolves.toEqual(payload);
+        expect(latestGuardedFetchParams().url).toBe(`${url}?key=${encoded}`);
+        await flushLogger();
+        const message = await readFile(logFile, "utf8");
+        expect(message).toContain("Upstream rejected");
+        expect(message).not.toContain(credential);
+        expect(message).not.toContain(encoded);
+      } finally {
+        setLoggerOverride(null);
+        resetSecretRedactionRegistryForTest();
+      }
+    }));
+
+  it("rejects unregistered sentinels before guarded fetch", async () => {
+    const unknown = "oc-sent-v2.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA.end";
+    await expect(
+      buildGuardedModelFetch(headerModel)(url, {
+        headers: { Authorization: `Bearer ${unknown}` },
+      }),
+    ).rejects.toThrow(
+      `Secret sentinel ${unknown} is not registered in this process; refusing to send request`,
+    );
+    expect(fetchWithSsrFGuardMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("buildGuardedModelFetch SSE readability", () => {
+  const completionModel = { ...model, api: "openai-completions" as const };
+  const url = `${completionModel.baseUrl}/chat/completions`;
+
+  installProviderTransportFetchTestHooks();
+
+  it.each(["prepared HTML", "untyped HTML"])(
+    "rejects %s instead of returning a successful stream",
+    async (mode) => {
+      const { release } = mockStream(
+        ["<html>not the API</html>"],
+        mode === "prepared HTML" ? "text/html" : undefined,
+      );
+      const body =
+        mode === "prepared HTML"
+          ? (await prepareModelRequestBody(undefined)({ model: completionModel.id, stream: true }))
+              .body
+          : '{"stream":true}';
+      await expect(
+        buildGuardedModelFetch(completionModel)(url, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body,
         }),
-        finalUrl: "https://api.anthropic.com/v1/messages",
-        release: vi.fn(async () => undefined),
+      ).rejects.toMatchObject({
+        name: "ProviderHttpError",
+        status: 200,
+        code: "invalid_provider_content_type",
+        errorType: "invalid_response",
+        message: expect.stringMatching(/baseUrl.*\/v1 path prefix/),
+      });
+      expect(release).toHaveBeenCalled();
+    },
+  );
+
+  it.each(["sanitized", "official", "opt-out"])(
+    "observes comment lines without event separators on %s streams",
+    async (mode) => {
+      const chunks = [
+        "\uFEFF: 🦞 keep",
+        "alive\r",
+        "\n: second\n: third\r",
+        '🦞: not a comment\nevent: ping\n\ndata: {"ok": true}\n\n',
+      ];
+      const bytes = new TextEncoder().encode(chunks.join(""));
+      // Split the BOM and multibyte text as well as CRLF across network chunks.
+      mockStream(
+        Array.from(bytes, (_, index) => bytes.subarray(index, index + 1)),
+        "text/event-stream",
+      );
+      using decode = vi.spyOn(TextDecoder.prototype, "decode");
+      const target =
+        mode === "official"
+          ? { ...completionModel, provider: "openai", baseUrl: "https://api.openai.com/v1" }
+          : completionModel;
+      const onSseComment = vi.fn();
+      const response = await request(undefined, target, {
+        onSseComment,
+        sanitizeSse: mode !== "opt-out",
       });
 
-      const { buildGuardedModelFetch } = await import("./provider-transport-fetch.js");
-      const response = await buildGuardedModelFetch(anthropicModel)(
-        "https://api.anthropic.com/v1/messages",
-        { method: "POST" },
-      );
+      if (mode === "sanitized") {
+        await expect(response.text()).resolves.toBe('data: {"ok": true}\n\n');
+      } else {
+        expect(new Uint8Array(await response.arrayBuffer())).toEqual(
+          new TextEncoder().encode(chunks.join("")),
+        );
+      }
+      expect(onSseComment).toHaveBeenCalledTimes(3);
+      if (mode !== "sanitized") {
+        // The observer forwards bytes; UTF-8 decoding belongs to the SDK consumer.
+        expect(decode).not.toHaveBeenCalled();
+      }
+    },
+  );
 
-      expect(response.status).toBe(429);
-      expect(response.headers.get("retry-after")).toBe("239");
-      expect(response.headers.get("x-should-retry")).toBe("false");
-    });
-
-    it("parses retry-after-ms from OpenAI-compatible responses", async () => {
-      fetchWithSsrFGuardMock.mockResolvedValue({
-        response: new Response(null, {
-          status: 429,
-          headers: { "retry-after-ms": "90000" },
-        }),
-        finalUrl: "https://api.openai.com/v1/responses",
-        release: vi.fn(async () => undefined),
-      });
-
-      const { buildGuardedModelFetch } = await import("./provider-transport-fetch.js");
-      const response = await buildGuardedModelFetch(openaiModel)(
-        "https://api.openai.com/v1/responses",
-        { method: "POST" },
-      );
-
-      expect(response.headers.get("x-should-retry")).toBe("false");
-    });
-
-    it("parses HTTP-date retry-after values", async () => {
-      const future = new Date(Date.now() + 120_000).toUTCString();
-      fetchWithSsrFGuardMock.mockResolvedValue({
-        response: new Response(null, {
-          status: 503,
-          headers: { "retry-after": future },
-        }),
-        finalUrl: "https://api.anthropic.com/v1/messages",
-        release: vi.fn(async () => undefined),
-      });
-
-      const { buildGuardedModelFetch } = await import("./provider-transport-fetch.js");
-      const response = await buildGuardedModelFetch(anthropicModel)(
-        "https://api.anthropic.com/v1/messages",
-        { method: "POST" },
-      );
-
-      expect(response.headers.get("x-should-retry")).toBe("false");
-    });
-
-    it("respects OPENCLAW_SDK_RETRY_MAX_WAIT_SECONDS", async () => {
-      process.env.OPENCLAW_SDK_RETRY_MAX_WAIT_SECONDS = "10";
-      fetchWithSsrFGuardMock.mockResolvedValue({
-        response: new Response(null, {
-          status: 429,
-          headers: { "retry-after": "30" },
-        }),
-        finalUrl: "https://api.anthropic.com/v1/messages",
-        release: vi.fn(async () => undefined),
-      });
-
-      const { buildGuardedModelFetch } = await import("./provider-transport-fetch.js");
-      const response = await buildGuardedModelFetch(anthropicModel)(
-        "https://api.anthropic.com/v1/messages",
-        { method: "POST" },
-      );
-
-      expect(response.headers.get("x-should-retry")).toBe("false");
-    });
-
-    it("injects x-should-retry:false for terminal 429 responses without retry-after", async () => {
-      fetchWithSsrFGuardMock.mockResolvedValue({
-        response: new Response("Sorry, you've exceeded your weekly rate limit.", {
-          status: 429,
-          headers: { "content-type": "text/plain; charset=utf-8" },
-        }),
-        finalUrl: "https://api.individual.githubcopilot.com/responses",
-        release: vi.fn(async () => undefined),
-      });
-
-      const { buildGuardedModelFetch } = await import("./provider-transport-fetch.js");
-      const response = await buildGuardedModelFetch(openaiModel)(
-        "https://api.individual.githubcopilot.com/responses",
-        { method: "POST" },
-      );
-
-      expect(response.status).toBe(429);
-      expect(response.headers.get("x-should-retry")).toBe("false");
-      await expect(response.text()).resolves.toContain("weekly rate limit");
-    });
-
-    it("keeps short retry-after 429 responses retryable", async () => {
-      fetchWithSsrFGuardMock.mockResolvedValue({
-        response: new Response(null, {
-          status: 429,
-          headers: { "retry-after": "30" },
-        }),
-        finalUrl: "https://api.anthropic.com/v1/messages",
-        release: vi.fn(async () => undefined),
-      });
-
-      const { buildGuardedModelFetch } = await import("./provider-transport-fetch.js");
-      const response = await buildGuardedModelFetch(anthropicModel)(
-        "https://api.anthropic.com/v1/messages",
-        { method: "POST" },
-      );
-
-      expect(response.headers.get("x-should-retry")).toBeNull();
-    });
-
-    it("can be disabled with OPENCLAW_SDK_RETRY_MAX_WAIT_SECONDS=0", async () => {
-      process.env.OPENCLAW_SDK_RETRY_MAX_WAIT_SECONDS = "0";
-      fetchWithSsrFGuardMock.mockResolvedValue({
-        response: new Response(null, {
-          status: 429,
-          headers: { "retry-after": "239" },
-        }),
-        finalUrl: "https://api.anthropic.com/v1/messages",
-        release: vi.fn(async () => undefined),
-      });
-
-      const { buildGuardedModelFetch } = await import("./provider-transport-fetch.js");
-      const response = await buildGuardedModelFetch(anthropicModel)(
-        "https://api.anthropic.com/v1/messages",
-        { method: "POST" },
-      );
-
-      expect(response.headers.get("x-should-retry")).toBeNull();
-    });
-
-    it("leaves short retry-after values untouched", async () => {
-      fetchWithSsrFGuardMock.mockResolvedValue({
-        response: new Response(null, {
-          status: 429,
-          headers: { "retry-after": "30" },
-        }),
-        finalUrl: "https://api.anthropic.com/v1/messages",
-        release: vi.fn(async () => undefined),
-      });
-
-      const { buildGuardedModelFetch } = await import("./provider-transport-fetch.js");
-      const response = await buildGuardedModelFetch(anthropicModel)(
-        "https://api.anthropic.com/v1/messages",
-        { method: "POST" },
-      );
-
-      expect(response.headers.get("x-should-retry")).toBeNull();
-    });
-
-    it("treats malformed 429 retry-after values as terminal", async () => {
-      fetchWithSsrFGuardMock.mockResolvedValue({
-        response: new Response(null, {
-          status: 429,
-          headers: { "retry-after": "soon" },
-        }),
-        finalUrl: "https://api.anthropic.com/v1/messages",
-        release: vi.fn(async () => undefined),
-      });
-
-      const { buildGuardedModelFetch } = await import("./provider-transport-fetch.js");
-      const response = await buildGuardedModelFetch(anthropicModel)(
-        "https://api.anthropic.com/v1/messages",
-        { method: "POST" },
-      );
-
-      expect(response.headers.get("x-should-retry")).toBe("false");
-    });
-
-    it("ignores retry-after on non-retryable responses", async () => {
-      fetchWithSsrFGuardMock.mockResolvedValue({
-        response: new Response(null, {
-          status: 400,
-          headers: { "retry-after": "239" },
-        }),
-        finalUrl: "https://api.anthropic.com/v1/messages",
-        release: vi.fn(async () => undefined),
-      });
-
-      const { buildGuardedModelFetch } = await import("./provider-transport-fetch.js");
-      const response = await buildGuardedModelFetch(anthropicModel)(
-        "https://api.anthropic.com/v1/messages",
-        { method: "POST" },
-      );
-
-      expect(response.headers.get("x-should-retry")).toBeNull();
-    });
+  it.each([
+    {
+      name: "mixed chunked framing and multiline data, excluding blank keepalives",
+      chunks: [
+        "event: ping\ndata\ndata:\ndata: \t\uFEFF\u00A0\n\nData: ignored\n data: ignored\ndatabase: ignored\nignored\u2028data: ignored\u2029data: ignored\n\n",
+        'data: {"ok"',
+        ": true}\n",
+        "\n",
+        "event: ping\r",
+        "\rdata: \u0085\r",
+        "\rdata: \u200B\r\r",
+        'data:\r\ndata: {\r\ndata: "ok": true}\r\ndata: \t\r',
+        "\n\r",
+        "\n",
+        "event: ping\ndata\ndata: \t\uFEFF\u00A0",
+      ],
+      expected:
+        'data: {"ok": true}\n\ndata: \u0085\r\rdata: \u200B\r\r' +
+        'data:\r\ndata: {\r\ndata: "ok": true}\r\ndata: \t\r\n\r\n',
+    },
+    {
+      name: "a readable EOF tail ending with a blank data line",
+      chunks: ['data: {"ok": true}\ndata: \t'],
+      expected: 'data: {"ok": true}\ndata: \t',
+    },
+  ])("preserves $name", async ({ chunks, expected }) => {
+    mockStream(chunks, "text/event-stream");
+    await expect((await buildGuardedModelFetch(completionModel)(url)).text()).resolves.toBe(
+      expected,
+    );
   });
 });

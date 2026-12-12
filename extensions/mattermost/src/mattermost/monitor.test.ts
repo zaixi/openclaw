@@ -1,765 +1,214 @@
-import { createClaimableDedupe } from "openclaw/plugin-sdk/persistent-dedupe";
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { OpenClawConfig } from "../../runtime-api.js";
+import "./monitor-helpers.test-support.js";
+import "./monitor-onchar.test-support.js";
+import { createPluginRuntimeMock } from "openclaw/plugin-sdk/channel-test-helpers";
+import { beforeEach, describe, expect, it } from "vitest";
+import { setMattermostRuntime } from "../runtime.js";
+import type { ResolvedMattermostAccount } from "./accounts.js";
 import { resolveMattermostAccount } from "./accounts.js";
-import * as clientModule from "./client.js";
-import type { MattermostClient } from "./client.js";
 import {
-  buildMattermostModelPickerSelectMessageSid,
-  canFinalizeMattermostPreviewInPlace,
-  deliverMattermostReplyWithDraftPreview,
-  evaluateMattermostMentionGate,
-  MattermostRetryableInboundError,
-  processMattermostReplayGuardedPost,
-  resolveMattermostReactionChannelId,
-  resolveMattermostEffectiveReplyToId,
-  resolveMattermostReplyRootId,
+  authorizeMattermostCommandInvocation,
+  resolveMattermostMonitorInboundAccess,
+} from "./monitor-auth.js";
+import {
+  buildMattermostButtonInteractionMessageSid,
+  formatMattermostFinalDeliveryOutcomeLog,
+  resolveMattermostInteractionReplyRootId,
   resolveMattermostThreadSessionContext,
-  shouldFinalizeMattermostPreviewAfterDispatch,
-  shouldClearMattermostDraftPreview,
-  type MattermostMentionGateInput,
-  type MattermostRequireMentionResolverInput,
-} from "./monitor.js";
+  shouldUpdateMattermostDraftToolProgress,
+} from "./monitor-context.js";
 
-function resolveRequireMentionForTest(params: MattermostRequireMentionResolverInput): boolean {
-  const root = params.cfg.channels?.mattermost;
-  const accountGroups = (
-    root?.accounts?.[params.accountId] as
-      | { groups?: Record<string, { requireMention?: boolean }> }
-      | undefined
-  )?.groups;
-  const groups = accountGroups ?? root?.groups;
-  const typedGroups = groups as Record<string, { requireMention?: boolean }> | undefined;
-  const groupConfig = params.groupId ? typedGroups?.[params.groupId] : undefined;
-  const defaultGroupConfig = typedGroups?.["*"];
-  const configMention =
-    typeof groupConfig?.requireMention === "boolean"
-      ? groupConfig.requireMention
-      : typeof defaultGroupConfig?.requireMention === "boolean"
-        ? defaultGroupConfig.requireMention
-        : undefined;
-  if (typeof configMention === "boolean") {
-    return configMention;
-  }
-  if (typeof params.requireMentionOverride === "boolean") {
-    return params.requireMentionOverride;
-  }
-  return true;
-}
+describe("Mattermost monitor context", () => {
+  it.each([
+    ["direct", "root", "interaction:post:approve", "root"],
+    ["channel", undefined, "other-post", "other-post"],
+    ["direct", undefined, "interaction:post:approve", undefined],
+  ] as const)(
+    "resolves %s interaction with root %s and reply %s",
+    (kind, threadRootId, replyToId, expected) => {
+      const interactionMessageSid = buildMattermostButtonInteractionMessageSid({
+        postId: "post",
+        actionId: "approve",
+      });
+      expect(interactionMessageSid).toBe("interaction:post:approve");
+      expect(
+        resolveMattermostInteractionReplyRootId({
+          kind,
+          threadRootId,
+          replyToId,
+          interactionMessageSid,
+          sourcePostId: "post",
+        }),
+      ).toBe(expected);
+    },
+  );
 
-const updateMattermostPostSpy = vi.spyOn(clientModule, "updateMattermostPost");
+  it("starts direct threads without a parent session", () => {
+    expect(
+      resolveMattermostThreadSessionContext({
+        kind: "direct",
+        replyToMode: "first",
+        baseSessionKey: "base",
+        postId: "post",
+      }),
+    ).toEqual({
+      effectiveReplyToId: "post",
+      sessionKey: "base:thread:post",
+      parentSessionKey: undefined,
+    });
+  });
 
-function createMattermostClientMock(): MattermostClient {
-  return {
-    baseUrl: "https://chat.example.com",
-    apiBaseUrl: "https://chat.example.com/api/v4",
-    token: "token",
-    request: vi.fn(async () => ({})) as MattermostClient["request"],
-    fetchImpl: vi.fn(
-      async () => new Response(null, { status: 200 }),
-    ) as MattermostClient["fetchImpl"],
-  };
-}
+  it("disables tool progress when streaming is off", () => {
+    expect(
+      shouldUpdateMattermostDraftToolProgress(
+        account({
+          streaming: { mode: "off", progress: { toolProgress: true } },
+        }),
+      ),
+    ).toBe(false);
+  });
 
-function createDraftStreamMock(postId: string | undefined = "preview-post-1") {
-  return {
-    flush: vi.fn(async () => {}),
-    postId: vi.fn(() => postId),
-    clear: vi.fn(async () => {}),
-    discardPending: vi.fn(async () => {}),
-    seal: vi.fn(async () => {}),
-  };
-}
-
-beforeEach(() => {
-  vi.clearAllMocks();
-  updateMattermostPostSpy.mockResolvedValue({ id: "patched" } as never);
-});
-
-function evaluateMentionGateForMessage(params: { cfg: OpenClawConfig; threadRootId?: string }) {
-  const account = resolveMattermostAccount({ cfg: params.cfg, accountId: "default" });
-  const resolver = vi.fn(resolveRequireMentionForTest);
-  const input: MattermostMentionGateInput = {
-    kind: "channel",
-    cfg: params.cfg,
-    accountId: account.accountId,
-    channelId: "chan-1",
-    threadRootId: params.threadRootId,
-    requireMentionOverride: account.requireMention,
-    resolveRequireMention: resolver,
-    wasMentioned: false,
-    isControlCommand: false,
-    commandAuthorized: false,
-    oncharEnabled: false,
-    oncharTriggered: false,
-    canDetectMention: true,
-  };
-  const decision = evaluateMattermostMentionGate(input);
-  return { account, resolver, decision };
-}
-
-describe("mattermost mention gating", () => {
-  it("accepts unmentioned root channel posts in onmessage mode", () => {
-    const cfg: OpenClawConfig = {
-      channels: {
-        mattermost: {
-          chatmode: "onmessage",
-          groupPolicy: "open",
-        },
-      },
-    };
-    const { resolver, decision } = evaluateMentionGateForMessage({ cfg });
-    expect(decision.dropReason).toBeNull();
-    expect(decision.shouldRequireMention).toBe(false);
-    expect(resolver).toHaveBeenCalledWith(
-      expect.objectContaining({
+  it.each([
+    ["media", { mediaUrl: "https://example.com/a.png" }, "delivered reply to channel:town-square"],
+    ["empty", { text: " \n\t " }, undefined],
+    [
+      "empty",
+      { text: "work result" },
+      "mattermost no-visible-reply: no-visible-reply-after-final-delivery to=channel:town-square accountId=default agentId=agent-1 outcome=empty finalTextLength=11 mediaUrlCount=0",
+    ],
+  ] as const)("reports %s delivery for %j", (outcome, payload, expected) => {
+    expect(
+      formatMattermostFinalDeliveryOutcomeLog({
+        outcome,
+        payload,
+        to: "channel:town-square",
         accountId: "default",
-        groupId: "chan-1",
-        requireMentionOverride: false,
+        agentId: "agent-1",
       }),
-    );
+    ).toBe(expected);
   });
+});
 
-  it("accepts unmentioned thread replies in onmessage mode", () => {
-    const cfg: OpenClawConfig = {
+const account = (config: ResolvedMattermostAccount["config"]) =>
+  resolveMattermostAccount({
+    cfg: {
       channels: {
-        mattermost: {
-          chatmode: "onmessage",
-          groupPolicy: "open",
+        mattermost: { botToken: "bot-token", baseUrl: "https://chat.example.com", ...config },
+      },
+    },
+    accountId: "default",
+  });
+const channelInfo = { id: "chan-1", type: "O", name: "general", display_name: "General" };
+const command = {
+  cfg: {},
+  channelId: "chan-1",
+  channelInfo,
+  storeAllowFrom: [],
+  allowTextCommands: true,
+  hasControlCommand: true,
+  senderId: "trusted-user",
+  senderName: "Trusted User",
+};
+const inbound = {
+  cfg: {},
+  senderId: "trusted-user",
+  senderName: "Trusted User",
+  channelId: "chan-1",
+  groupPolicy: "allowlist" as const,
+  storeAllowFrom: ["user:attacker"],
+  allowTextCommands: false,
+  hasControlCommand: false,
+};
+
+describe("mattermost monitor authz", () => {
+  beforeEach(() => setMattermostRuntime(createPluginRuntimeMock()));
+
+  it.each([
+    ["direct", ["@group-owner"], ["trusted-user", "attacker"]],
+    ["channel", ["@group-owner"], ["group-owner"]],
+    ["channel", undefined, ["trusted-user"]],
+  ] as const)(
+    "isolates %s admission with group list %s",
+    async (kind, groupAllowFrom, expected) => {
+      const resolved = await resolveMattermostMonitorInboundAccess({
+        ...inbound,
+        storeAllowFrom: [...inbound.storeAllowFrom],
+        kind,
+        account: account({
+          allowFrom: ["@trusted-user"],
+          ...(groupAllowFrom ? { groupAllowFrom: [...groupAllowFrom] } : {}),
+        }),
+      });
+      expect(
+        kind === "direct"
+          ? resolved.senderAccess.effectiveAllowFrom
+          : resolved.senderAccess.effectiveGroupAllowFrom,
+      ).toEqual(expected);
+    },
+  );
+
+  it.each([
+    {
+      name: "denies unauthorized group command senders",
+      params: {
+        account: account({ groupPolicy: "allowlist", allowFrom: ["trusted-user"] }),
+        senderId: "attacker",
+        senderName: "attacker",
+      },
+      result: { ok: false, denyReason: "unauthorized", commandAuthorized: false },
+    },
+    {
+      name: "denies commands without trusted channel type",
+      params: {
+        channelId: "dm-1",
+        channelInfo: { id: "dm-1", name: "", display_name: "" },
+        account: account({ dmPolicy: "open", groupPolicy: "open", allowFrom: ["*"] }),
+      },
+      result: { ok: false, denyReason: "unknown-channel", commandAuthorized: false },
+    },
+    {
+      name: "authorizes group senders through static access groups",
+      params: {
+        channelInfo: { ...channelInfo, type: "g" },
+        account: account({ groupPolicy: "allowlist", groupAllowFrom: ["accessGroup:oncall"] }),
+        cfg: {
+          accessGroups: {
+            oncall: {
+              type: "message.senders" as const,
+              members: { mattermost: ["mattermost:trusted-user"] },
+            },
+          },
         },
       },
-    };
-    const { resolver, decision } = evaluateMentionGateForMessage({
-      cfg,
-      threadRootId: "thread-root-1",
-    });
-    expect(decision.dropReason).toBeNull();
-    expect(decision.shouldRequireMention).toBe(false);
-    const resolverCall = resolver.mock.calls.at(-1)?.[0];
-    expect(resolverCall?.groupId).toBe("chan-1");
-    expect(resolverCall?.groupId).not.toBe("thread-root-1");
-  });
-
-  it("rejects unmentioned channel posts in oncall mode", () => {
-    const cfg: OpenClawConfig = {
-      channels: {
-        mattermost: {
-          chatmode: "oncall",
-          groupPolicy: "open",
-        },
-      },
-    };
-    const { decision, account } = evaluateMentionGateForMessage({ cfg });
-    expect(account.requireMention).toBe(true);
-    expect(decision.shouldRequireMention).toBe(true);
-    expect(decision.dropReason).toBe("missing-mention");
-  });
-});
-
-describe("resolveMattermostReplyRootId with block streaming payloads", () => {
-  it("uses threadRootId for block-streamed payloads with replyToId", () => {
-    // When block streaming sends a payload with replyToId from the threading
-    // mode, the deliver callback should still use the existing threadRootId.
-    expect(
-      resolveMattermostReplyRootId({
-        kind: "channel",
-        threadRootId: "thread-root-1",
-        replyToId: "streamed-reply-id",
-      }),
-    ).toBe("thread-root-1");
-  });
-
-  it("falls back to payload replyToId when no threadRootId in block streaming", () => {
-    // Top-level channel message: no threadRootId, payload carries the
-    // inbound post id as replyToId from the "all" threading mode.
-    expect(
-      resolveMattermostReplyRootId({
-        kind: "channel",
-        replyToId: "inbound-post-for-threading",
-      }),
-    ).toBe("inbound-post-for-threading");
-  });
-});
-
-describe("resolveMattermostReplyRootId", () => {
-  it("uses replyToId for top-level replies", () => {
-    expect(
-      resolveMattermostReplyRootId({
-        kind: "channel",
-        replyToId: "inbound-post-123",
-      }),
-    ).toBe("inbound-post-123");
-  });
-
-  it("keeps the thread root when replying inside an existing thread", () => {
-    expect(
-      resolveMattermostReplyRootId({
-        kind: "channel",
-        threadRootId: "thread-root-456",
-        replyToId: "child-post-789",
-      }),
-    ).toBe("thread-root-456");
-  });
-
-  it("falls back to undefined when neither reply target is available", () => {
-    expect(resolveMattermostReplyRootId({ kind: "channel" })).toBeUndefined();
-  });
-
-  it("keeps direct-message replies top-level even when a payload reply target exists", () => {
-    expect(
-      resolveMattermostReplyRootId({
-        kind: "direct",
-        threadRootId: "dm-root-456",
-        replyToId: "dm-post-123",
-      }),
-    ).toBeUndefined();
-  });
-
-  it("keeps direct-message replies top-level when only the payload reply target exists", () => {
-    expect(
-      resolveMattermostReplyRootId({
-        kind: "direct",
-        replyToId: "dm-post-123",
-      }),
-    ).toBeUndefined();
-  });
-
-  it("keeps group replies on the existing Mattermost thread root", () => {
-    expect(
-      resolveMattermostReplyRootId({
-        kind: "group",
-        threadRootId: "group-root-456",
-        replyToId: "group-child-789",
-      }),
-    ).toBe("group-root-456");
-  });
-});
-
-describe("canFinalizeMattermostPreviewInPlace", () => {
-  it("allows in-place finalization when the final reply target matches the preview thread", () => {
-    expect(
-      canFinalizeMattermostPreviewInPlace({
-        kind: "channel",
-        previewRootId: "thread-root-456",
-        threadRootId: "thread-root-456",
-        replyToId: "child-post-789",
-      }),
-    ).toBe(true);
-  });
-
-  it("prevents in-place finalization when a top-level preview would become a threaded reply", () => {
-    expect(
-      canFinalizeMattermostPreviewInPlace({
-        kind: "channel",
-        replyToId: "child-post-789",
-      }),
-    ).toBe(false);
-  });
-
-  it("uses direct-message root suppression when checking in-place finalization", () => {
-    expect(
-      canFinalizeMattermostPreviewInPlace({
-        kind: "direct",
-        replyToId: "dm-post-123",
-      }),
-    ).toBe(true);
-  });
-});
-
-describe("shouldClearMattermostDraftPreview", () => {
-  it("deletes the preview after successful normal final delivery", () => {
-    expect(
-      shouldClearMattermostDraftPreview({
-        finalizedViaPreviewPost: false,
-        finalReplyDelivered: true,
-      }),
-    ).toBe(true);
-  });
-
-  it("keeps the preview when final delivery failed", () => {
-    expect(
-      shouldClearMattermostDraftPreview({
-        finalizedViaPreviewPost: false,
-        finalReplyDelivered: false,
-      }),
-    ).toBe(false);
-  });
-
-  it("keeps the preview when it already became the final reply", () => {
-    expect(
-      shouldClearMattermostDraftPreview({
-        finalizedViaPreviewPost: true,
-        finalReplyDelivered: true,
-      }),
-    ).toBe(false);
-  });
-});
-
-describe("deliverMattermostReplyWithDraftPreview", () => {
-  it("suppresses reasoning-prefixed finals before preview finalization", async () => {
-    const draftStream = createDraftStreamMock();
-    const deliverFinal = vi.fn(async () => {});
-
-    await deliverMattermostReplyWithDraftPreview({
-      payload: { text: "  \n > Reasoning:\n> _hidden_" } as never,
-      info: { kind: "final" },
-      kind: "channel",
-      client: createMattermostClientMock(),
-      draftStream,
-      effectiveReplyToId: "thread-root-1",
-      resolvePreviewFinalText: (text) => text?.trim(),
-      previewState: { finalizedViaPreviewPost: false },
-      logVerboseMessage: vi.fn(),
-      deliverFinal,
-    });
-
-    expect(deliverFinal).not.toHaveBeenCalled();
-    expect(draftStream.flush).not.toHaveBeenCalled();
-    expect(draftStream.discardPending).not.toHaveBeenCalled();
-    expect(draftStream.clear).not.toHaveBeenCalled();
-    expect(updateMattermostPostSpy).not.toHaveBeenCalled();
-  });
-
-  it("deletes the preview after a successful normal final send", async () => {
-    const draftStream = createDraftStreamMock();
-    const deliverFinal = vi.fn(async () => {});
-
-    await deliverMattermostReplyWithDraftPreview({
-      payload: { text: "All good", replyToId: "reply-1" } as never,
-      info: { kind: "final" },
-      kind: "channel",
-      client: createMattermostClientMock(),
-      draftStream,
-      resolvePreviewFinalText: (text) => text?.trim(),
-      previewState: { finalizedViaPreviewPost: false },
-      logVerboseMessage: vi.fn(),
-      deliverFinal,
-    });
-
-    expect(deliverFinal).toHaveBeenCalledTimes(1);
-    expect(draftStream.flush).not.toHaveBeenCalled();
-    expect(draftStream.discardPending).toHaveBeenCalledTimes(1);
-    expect(draftStream.clear).toHaveBeenCalledTimes(1);
-    expect(updateMattermostPostSpy).not.toHaveBeenCalled();
-  });
-
-  it("deletes the preview after a successful non-finalizable media final", async () => {
-    const draftStream = createDraftStreamMock();
-    const deliverFinal = vi.fn(async () => {});
-
-    await deliverMattermostReplyWithDraftPreview({
-      payload: {
-        text: "Photo",
-        replyToId: "reply-1",
-        mediaUrl: "https://example.com/a.png",
-      } as never,
-      info: { kind: "final" },
-      kind: "channel",
-      client: createMattermostClientMock(),
-      draftStream,
-      effectiveReplyToId: "thread-root-1",
-      resolvePreviewFinalText: (text) => text?.trim(),
-      previewState: { finalizedViaPreviewPost: false },
-      logVerboseMessage: vi.fn(),
-      deliverFinal,
-    });
-
-    expect(deliverFinal).toHaveBeenCalledTimes(1);
-    expect(draftStream.flush).not.toHaveBeenCalled();
-    expect(draftStream.discardPending).toHaveBeenCalledTimes(1);
-    expect(draftStream.clear).toHaveBeenCalledTimes(1);
-  });
-
-  it("does not flush error finals before normal delivery", async () => {
-    const draftStream = createDraftStreamMock();
-    const deliverFinal = vi.fn(async () => {});
-
-    await deliverMattermostReplyWithDraftPreview({
-      payload: { text: "Error", isError: true } as never,
-      info: { kind: "final" },
-      kind: "channel",
-      client: createMattermostClientMock(),
-      draftStream,
-      effectiveReplyToId: "thread-root-1",
-      resolvePreviewFinalText: (text) => text?.trim(),
-      previewState: { finalizedViaPreviewPost: false },
-      logVerboseMessage: vi.fn(),
-      deliverFinal,
-    });
-
-    expect(draftStream.flush).not.toHaveBeenCalled();
-    expect(deliverFinal).toHaveBeenCalledTimes(1);
-    expect(draftStream.clear).toHaveBeenCalledTimes(1);
-  });
-
-  it("finalizes the preview in place when the final targets the same thread", async () => {
-    const draftStream = createDraftStreamMock();
-    const deliverFinal = vi.fn(async () => {});
-
-    await deliverMattermostReplyWithDraftPreview({
-      payload: { text: "Final answer", replyToId: "child-post-789" } as never,
-      info: { kind: "final" },
-      kind: "channel",
-      client: createMattermostClientMock(),
-      draftStream,
-      effectiveReplyToId: "thread-root-456",
-      resolvePreviewFinalText: (text) => text?.trim(),
-      previewState: { finalizedViaPreviewPost: false },
-      logVerboseMessage: vi.fn(),
-      deliverFinal,
-    });
-
-    expect(updateMattermostPostSpy).toHaveBeenCalledWith(
-      expect.anything(),
-      "preview-post-1",
-      expect.objectContaining({ message: "Final answer" }),
-    );
-    expect(draftStream.flush).toHaveBeenCalledTimes(1);
-    expect(draftStream.seal).toHaveBeenCalledTimes(1);
-    expect(draftStream.seal.mock.invocationCallOrder[0]).toBeLessThan(
-      updateMattermostPostSpy.mock.invocationCallOrder[0] ?? Number.POSITIVE_INFINITY,
-    );
-    expect(deliverFinal).not.toHaveBeenCalled();
-    expect(draftStream.clear).not.toHaveBeenCalled();
-  });
-
-  it("keeps the existing preview unchanged when final delivery fails", async () => {
-    const draftStream = createDraftStreamMock();
-    const deliverFinal = vi.fn(async () => {
-      throw new Error("send failed");
-    });
-
-    await expect(
-      deliverMattermostReplyWithDraftPreview({
-        payload: { text: "Broken", replyToId: "reply-1" } as never,
-        info: { kind: "final" },
-        kind: "channel",
-        client: createMattermostClientMock(),
-        draftStream,
-        resolvePreviewFinalText: (text) => text?.trim(),
-        previewState: { finalizedViaPreviewPost: false },
-        logVerboseMessage: vi.fn(),
-        deliverFinal,
-      }),
-    ).rejects.toThrow("send failed");
-
-    expect(draftStream.discardPending).toHaveBeenCalledTimes(1);
-    expect(draftStream.clear).not.toHaveBeenCalled();
-    expect(updateMattermostPostSpy).not.toHaveBeenCalledWith(
-      expect.anything(),
-      "preview-post-1",
-      expect.objectContaining({ message: "↓ See below." }),
+      result: { ok: true, commandAuthorized: true },
+    },
+  ])("$name", async ({ params, result }) => {
+    expect(await authorizeMattermostCommandInvocation({ ...command, ...params })).toMatchObject(
+      result,
     );
   });
-});
 
-describe("shouldFinalizeMattermostPreviewAfterDispatch", () => {
-  it("reuses the preview only for a single eligible final payload", () => {
+  it.each([
+    [
+      "DM commands in open mode",
+      { dmPolicy: "open" },
+      { allowTextCommands: true, hasControlCommand: true },
+      { ingress: { decision: "block" }, commandAccess: { authorized: false } },
+    ],
+    [
+      "direct reactions without pairing admission",
+      { dmPolicy: "pairing" },
+      { senderId: "new-user", senderName: "New User", eventKind: "reaction", mayPair: false },
+      { ingress: { decision: "block", reasonCode: "event_pairing_not_allowed" } },
+    ],
+  ] as const)("denies %s", async (_name, config, overrides, result) => {
     expect(
-      shouldFinalizeMattermostPreviewAfterDispatch({
-        finalCount: 1,
-        canFinalizeInPlace: true,
-      }),
-    ).toBe(true);
-  });
-
-  it("falls back to normal sends for multi-payload finals", () => {
-    expect(
-      shouldFinalizeMattermostPreviewAfterDispatch({
-        finalCount: 2,
-        canFinalizeInPlace: true,
-      }),
-    ).toBe(false);
-  });
-
-  it("falls back to normal sends when the final cannot be edited into the preview", () => {
-    expect(
-      shouldFinalizeMattermostPreviewAfterDispatch({
-        finalCount: 1,
-        canFinalizeInPlace: false,
-      }),
-    ).toBe(false);
-  });
-});
-
-describe("resolveMattermostEffectiveReplyToId", () => {
-  it("keeps an existing thread root", () => {
-    expect(
-      resolveMattermostEffectiveReplyToId({
-        kind: "channel",
-        postId: "post-123",
-        replyToMode: "all",
-        threadRootId: "thread-root-456",
-      }),
-    ).toBe("thread-root-456");
-  });
-
-  it("suppresses existing thread roots when replyToMode is off", () => {
-    expect(
-      resolveMattermostEffectiveReplyToId({
-        kind: "channel",
-        postId: "post-123",
-        replyToMode: "off",
-        threadRootId: "thread-root-456",
-      }),
-    ).toBeUndefined();
-  });
-
-  it("starts a thread for top-level channel messages when replyToMode is all", () => {
-    expect(
-      resolveMattermostEffectiveReplyToId({
-        kind: "channel",
-        postId: "post-123",
-        replyToMode: "all",
-      }),
-    ).toBe("post-123");
-  });
-
-  it("starts a thread for top-level group messages when replyToMode is first", () => {
-    expect(
-      resolveMattermostEffectiveReplyToId({
-        kind: "group",
-        postId: "post-123",
-        replyToMode: "first",
-      }),
-    ).toBe("post-123");
-  });
-
-  it("keeps direct messages non-threaded", () => {
-    expect(
-      resolveMattermostEffectiveReplyToId({
+      await resolveMattermostMonitorInboundAccess({
+        ...inbound,
         kind: "direct",
-        postId: "post-123",
-        replyToMode: "all",
+        account: account(config),
+        storeAllowFrom: [],
+        ...overrides,
       }),
-    ).toBeUndefined();
-  });
-
-  it("suppresses existing direct-message thread roots", () => {
-    expect(
-      resolveMattermostEffectiveReplyToId({
-        kind: "direct",
-        postId: "post-123",
-        replyToMode: "all",
-        threadRootId: "dm-root-456",
-      }),
-    ).toBeUndefined();
-  });
-});
-
-describe("resolveMattermostThreadSessionContext", () => {
-  it("forks channel sessions by top-level post when replyToMode is all", () => {
-    expect(
-      resolveMattermostThreadSessionContext({
-        baseSessionKey: "agent:main:mattermost:default:chan-1",
-        kind: "channel",
-        postId: "post-123",
-        replyToMode: "all",
-      }),
-    ).toEqual({
-      effectiveReplyToId: "post-123",
-      sessionKey: "agent:main:mattermost:default:chan-1:thread:post-123",
-      parentSessionKey: "agent:main:mattermost:default:chan-1",
-    });
-  });
-
-  it("keeps existing thread roots for threaded follow-ups", () => {
-    expect(
-      resolveMattermostThreadSessionContext({
-        baseSessionKey: "agent:main:mattermost:default:chan-1",
-        kind: "group",
-        postId: "post-123",
-        replyToMode: "first",
-        threadRootId: "root-456",
-      }),
-    ).toEqual({
-      effectiveReplyToId: "root-456",
-      sessionKey: "agent:main:mattermost:default:chan-1:thread:root-456",
-      parentSessionKey: "agent:main:mattermost:default:chan-1",
-    });
-  });
-
-  it("keeps threaded messages top-level when replyToMode is off", () => {
-    expect(
-      resolveMattermostThreadSessionContext({
-        baseSessionKey: "agent:main:mattermost:default:chan-1",
-        kind: "group",
-        postId: "post-123",
-        replyToMode: "off",
-        threadRootId: "root-456",
-      }),
-    ).toEqual({
-      effectiveReplyToId: undefined,
-      sessionKey: "agent:main:mattermost:default:chan-1",
-      parentSessionKey: undefined,
-    });
-  });
-
-  it("keeps direct-message sessions linear", () => {
-    expect(
-      resolveMattermostThreadSessionContext({
-        baseSessionKey: "agent:main:mattermost:default:user-1",
-        kind: "direct",
-        postId: "post-123",
-        replyToMode: "all",
-        threadRootId: "dm-root-456",
-      }),
-    ).toEqual({
-      effectiveReplyToId: undefined,
-      sessionKey: "agent:main:mattermost:default:user-1",
-      parentSessionKey: undefined,
-    });
-  });
-});
-
-describe("processMattermostReplayGuardedPost", () => {
-  it("skips duplicate message batches after a successful commit", async () => {
-    const replayGuard = createClaimableDedupe({
-      ttlMs: 10_000,
-      memoryMaxSize: 100,
-    });
-    const handlePost = vi.fn(async () => undefined);
-
-    await expect(
-      processMattermostReplayGuardedPost({
-        replayGuard,
-        accountId: "acct",
-        messageIds: ["post-1"],
-        handlePost,
-      }),
-    ).resolves.toBe("processed");
-    await expect(
-      processMattermostReplayGuardedPost({
-        replayGuard,
-        accountId: "acct",
-        messageIds: ["post-1"],
-        handlePost,
-      }),
-    ).resolves.toBe("duplicate");
-
-    expect(handlePost).toHaveBeenCalledTimes(1);
-  });
-
-  it("releases claims for explicit retryable failures", async () => {
-    const replayGuard = createClaimableDedupe({
-      ttlMs: 10_000,
-      memoryMaxSize: 100,
-    });
-    let attempts = 0;
-    const handlePost = vi.fn(async () => {
-      attempts += 1;
-      if (attempts === 1) {
-        throw new MattermostRetryableInboundError("retry me");
-      }
-    });
-
-    await expect(
-      processMattermostReplayGuardedPost({
-        replayGuard,
-        accountId: "acct",
-        messageIds: ["post-2"],
-        handlePost,
-      }),
-    ).rejects.toThrow("retry me");
-    await expect(
-      processMattermostReplayGuardedPost({
-        replayGuard,
-        accountId: "acct",
-        messageIds: ["post-2"],
-        handlePost,
-      }),
-    ).resolves.toBe("processed");
-
-    expect(handlePost).toHaveBeenCalledTimes(2);
-  });
-
-  it("keeps replay committed after a non-retryable failure", async () => {
-    const replayGuard = createClaimableDedupe({
-      ttlMs: 10_000,
-      memoryMaxSize: 100,
-    });
-    const visibleSideEffect = vi.fn();
-    const handlePost = vi.fn(async () => {
-      visibleSideEffect();
-      throw new Error("post-send failure");
-    });
-
-    await expect(
-      processMattermostReplayGuardedPost({
-        replayGuard,
-        accountId: "acct",
-        messageIds: ["post-3"],
-        handlePost,
-      }),
-    ).rejects.toThrow("post-send failure");
-    await expect(
-      processMattermostReplayGuardedPost({
-        replayGuard,
-        accountId: "acct",
-        messageIds: ["post-3"],
-        handlePost,
-      }),
-    ).resolves.toBe("duplicate");
-
-    expect(handlePost).toHaveBeenCalledTimes(1);
-    expect(visibleSideEffect).toHaveBeenCalledTimes(1);
-  });
-});
-
-describe("buildMattermostModelPickerSelectMessageSid", () => {
-  it("stays stable for the same picker selection", () => {
-    expect(
-      buildMattermostModelPickerSelectMessageSid({
-        postId: "post-1",
-        provider: "OpenAI",
-        model: " GPT-5 ",
-      }),
-    ).toBe("interaction:post-1:select:openai/gpt-5");
-    expect(
-      buildMattermostModelPickerSelectMessageSid({
-        postId: "post-1",
-        provider: "openai",
-        model: "gpt-5",
-      }),
-    ).toBe("interaction:post-1:select:openai/gpt-5");
-  });
-
-  it("keeps different model selections distinct", () => {
-    expect(
-      buildMattermostModelPickerSelectMessageSid({
-        postId: "post-1",
-        provider: "openai",
-        model: "gpt-5",
-      }),
-    ).not.toBe(
-      buildMattermostModelPickerSelectMessageSid({
-        postId: "post-1",
-        provider: "openai",
-        model: "gpt-4.1",
-      }),
-    );
-  });
-});
-
-describe("resolveMattermostReactionChannelId", () => {
-  it("prefers broadcast channel_id when present", () => {
-    expect(
-      resolveMattermostReactionChannelId({
-        broadcast: { channel_id: "chan-broadcast" },
-        data: { channel_id: "chan-data" },
-      }),
-    ).toBe("chan-broadcast");
-  });
-
-  it("falls back to data.channel_id when broadcast channel_id is missing", () => {
-    expect(
-      resolveMattermostReactionChannelId({
-        data: { channel_id: "chan-data" },
-      }),
-    ).toBe("chan-data");
-  });
-
-  it("returns undefined when neither payload location includes channel_id", () => {
-    expect(resolveMattermostReactionChannelId({})).toBeUndefined();
+    ).toMatchObject(result);
   });
 });

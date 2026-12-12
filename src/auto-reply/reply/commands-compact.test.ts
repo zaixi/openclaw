@@ -1,117 +1,87 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import path from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { testing as cliBackendsTesting } from "../../agents/cli-backends.test-support.js";
 import type { OpenClawConfig } from "../../config/config.js";
 import {
-  resolveAgentDirMock,
-  resolveSessionAgentIdMock,
-} from "./commands-agent-scope.test-support.js";
+  buildCompactParams,
+  compactEmbeddedAgentSession,
+  formatContextUsageShort,
+  handleCompactCommand,
+  incrementCompactionCount,
+  requireCompactEmbeddedAgentSessionCall,
+  requireIncrementCompactionCountCall,
+  requireResolveAgentDirCall,
+  requireResolveSessionAgentIdCall,
+  resetCompactCommandMocks,
+} from "./commands-compact.test-support.js";
 import type { HandleCommandsParams } from "./commands-types.js";
 
-vi.mock("./commands-compact.runtime.js", () => ({
-  abortEmbeddedPiRun: vi.fn(),
-  compactEmbeddedPiSession: vi.fn(),
-  enqueueSystemEvent: vi.fn(),
-  formatContextUsageShort: vi.fn(() => "Context 12.1k"),
-  formatTokenCount: vi.fn((value: number) => `${value}`),
-  incrementCompactionCount: vi.fn(),
-  isEmbeddedPiRunActive: vi.fn().mockReturnValue(false),
-  resolveFreshSessionTotalTokens: vi.fn(() => 12_345),
-  resolveSessionFilePath: vi.fn(() => "/tmp/session.json"),
-  resolveSessionFilePathOptions: vi.fn(() => ({})),
-  waitForEmbeddedPiRunEnd: vi.fn().mockResolvedValue(undefined),
-}));
+const compactCommandConfig: OpenClawConfig = {
+  commands: { text: true },
+  channels: { whatsapp: { allowFrom: ["*"] } },
+};
 
-const { compactEmbeddedPiSession, incrementCompactionCount, resolveSessionFilePathOptions } =
-  await import("./commands-compact.runtime.js");
-const { handleCompactCommand } = await import("./commands-compact.js");
-
-function buildCompactParams(
-  commandBodyNormalized: string,
-  cfg: OpenClawConfig,
-): HandleCommandsParams {
+function compactParams(overrides: Partial<HandleCommandsParams> = {}): HandleCommandsParams {
   return {
-    cfg,
-    ctx: {
-      Provider: "whatsapp",
-      Surface: "whatsapp",
-      CommandSource: "text",
-      CommandBody: commandBodyNormalized,
-    },
-    command: {
-      commandBodyNormalized,
-      isAuthorizedSender: true,
-      senderIsOwner: false,
-      senderId: "owner",
-      channel: "whatsapp",
-      ownerList: [],
-    },
-    sessionKey: "agent:main:main",
-    sessionStore: {},
-    resolveDefaultThinkingLevel: async () => "medium",
-  } as unknown as HandleCommandsParams;
+    ...buildCompactParams("/compact", compactCommandConfig),
+    sessionEntry: { sessionId: "session-1", updatedAt: Date.now() },
+    ...overrides,
+  };
+}
+
+function cliBackend(id = "claude-cli", modelProvider = "anthropic") {
+  return {
+    id,
+    modelProvider,
+    config: { command: id === "claude-cli" ? "claude" : id },
+    bundleMcp: false,
+  };
 }
 
 describe("handleCompactCommand", () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-    resolveAgentDirMock.mockImplementation(
-      (_cfg: unknown, agentId: string) => `/tmp/workspace/.openclaw/agents/${agentId}/agent`,
-    );
-    resolveSessionAgentIdMock.mockReturnValue("main");
+  beforeEach(resetCompactCommandMocks);
+  afterEach(() => {
+    cliBackendsTesting.resetDepsForTest();
+    vi.mocked(compactEmbeddedAgentSession).mockReset();
   });
 
-  it("returns null when command is not /compact", async () => {
-    const result = await handleCompactCommand(
-      buildCompactParams("/status", {
-        commands: { text: true },
-        channels: { whatsapp: { allowFrom: ["*"] } },
-      } as OpenClawConfig),
-      true,
-    );
-
-    expect(result).toBeNull();
-    expect(vi.mocked(compactEmbeddedPiSession)).not.toHaveBeenCalled();
+  it.each([
+    ["/status", true, null],
+    ["/compact", false, { shouldContinue: false }],
+  ] as const)("gates %s (authorized=%s)", async (body, authorized, expected) => {
+    const params = buildCompactParams(body, compactCommandConfig);
+    Object.assign(params.command, {
+      isAuthorizedSender: authorized,
+      senderId: authorized ? "owner" : "unauthorized",
+    });
+    const result = await handleCompactCommand(params, true);
+    expect(result).toEqual(expected);
+    expect(vi.mocked(compactEmbeddedAgentSession)).not.toHaveBeenCalled();
   });
 
-  it("rejects unauthorized /compact commands", async () => {
+  it("routes manual compaction with explicit trigger and context metadata", async () => {
+    vi.mocked(compactEmbeddedAgentSession).mockResolvedValueOnce({
+      ok: true,
+      compacted: false,
+    });
+    const abortController = new AbortController();
+    const ownerIds = Array.from({ length: 24 }, (_, index) =>
+      index === 23 ? "owner" : `owner-${index}`,
+    );
     const params = buildCompactParams("/compact", {
-      commands: { text: true },
-      channels: { whatsapp: { allowFrom: ["*"] } },
-    } as OpenClawConfig);
+      ...compactCommandConfig,
+      session: { store: "/tmp/openclaw-session-store.json" },
+    });
+    params.command.ownerList = ownerIds;
+    params.command.senderIsOwner = true;
 
     const result = await handleCompactCommand(
       {
         ...params,
-        command: {
-          ...params.command,
-          isAuthorizedSender: false,
-          senderId: "unauthorized",
-        },
-      } as HandleCommandsParams,
-      true,
-    );
-
-    expect(result).toEqual({ shouldContinue: false });
-    expect(vi.mocked(compactEmbeddedPiSession)).not.toHaveBeenCalled();
-  });
-
-  it("routes manual compaction with explicit trigger and context metadata", async () => {
-    vi.mocked(compactEmbeddedPiSession).mockResolvedValueOnce({
-      ok: true,
-      compacted: false,
-    });
-
-    const result = await handleCompactCommand(
-      {
-        ...buildCompactParams("/compact", {
-          commands: { text: true },
-          channels: { whatsapp: { allowFrom: ["*"] } },
-          session: { store: "/tmp/openclaw-session-store.json" },
-        } as OpenClawConfig),
         ctx: {
-          Provider: "whatsapp",
-          Surface: "whatsapp",
-          CommandSource: "text",
-          CommandBody: "/compact: focus on decisions",
+          ...params.ctx,
+          CommandBody: "/compact: focus on decisions\nAda: keep this label",
+          commandText: "/compact: focus on decisions\nAda: keep this label",
           From: "+15550001",
           To: "+15550002",
           SenderName: "Alice",
@@ -119,6 +89,7 @@ describe("handleCompactCommand", () => {
           SenderE164: "+15551234567",
         },
         agentDir: "/tmp/openclaw-agent-compact",
+        opts: { abortSignal: abortController.signal },
         sessionEntry: {
           sessionId: "session-1",
           updatedAt: Date.now(),
@@ -127,192 +98,202 @@ describe("handleCompactCommand", () => {
           space: "workspace-1",
           spawnedBy: "agent:main:parent",
           totalTokens: 12345,
+          authProfileOverride: "github-copilot:work",
         },
       } as HandleCommandsParams,
       true,
     );
 
     expect(result?.shouldContinue).toBe(false);
-    expect(vi.mocked(compactEmbeddedPiSession)).toHaveBeenCalledOnce();
-    expect(vi.mocked(compactEmbeddedPiSession)).toHaveBeenCalledWith(
-      expect.objectContaining({
-        sessionId: "session-1",
-        sessionKey: "agent:main:main",
-        allowGatewaySubagentBinding: true,
-        trigger: "manual",
-        customInstructions: "focus on decisions",
-        messageChannel: "whatsapp",
-        groupId: "group-1",
-        groupChannel: "#general",
-        groupSpace: "workspace-1",
-        spawnedBy: "agent:main:parent",
-        senderId: "owner",
-        senderName: "Alice",
-        senderUsername: "alice_u",
-        senderE164: "+15551234567",
-        agentDir: "/tmp/openclaw-agent-compact",
-      }),
-    );
+    expect(vi.mocked(compactEmbeddedAgentSession)).toHaveBeenCalledOnce();
+    const call = requireCompactEmbeddedAgentSessionCall();
+    expect(call).toMatchObject({
+      sessionId: "session-1",
+      sessionKey: "agent:main:main",
+      allowGatewaySubagentBinding: true,
+      trigger: "manual",
+      currentTokenCount: 12_345,
+      customInstructions: "focus on decisions\nAda: keep this label",
+      messageChannel: "whatsapp",
+      groupId: "group-1",
+      groupChannel: "#general",
+      groupSpace: "workspace-1",
+      spawnedBy: "agent:main:parent",
+      senderId: "owner",
+      senderName: "Alice",
+      senderUsername: "alice_u",
+      senderE164: "+15551234567",
+      agentDir: "/tmp/openclaw-agent-compact",
+      authProfileId: "github-copilot:work",
+      authProfileIdSource: "user",
+    });
+    expect(call.abortSignal).toBe(abortController.signal);
+    expect(call.ownerNumbers).toHaveLength(16);
+    expect(call.ownerNumbers?.at(-1)).toBe("owner");
+    expect(call).not.toHaveProperty("senderIsOwner");
+    expect(params.command.ownerList).toEqual(ownerIds);
+    expect(result?.reply?.text).toBe("⚙️ Compaction skipped: no reason reported • Context 12.1k");
   });
 
-  it("uses the canonical session agent when resolving the compaction session file", async () => {
-    vi.mocked(compactEmbeddedPiSession).mockResolvedValueOnce({
+  it.each([
+    ["already under target", "skipped: context is already under the compaction target", true],
+    ["no real conversation messages", "failed: nothing compactable in this session yet", false],
+    ["already_compacted", "skipped: session is already compacted", true],
+    [
+      "already under target: 11.5k raw tokens outside the fresh tail are below the 20k leaf chunk",
+      "skipped: context is already under the compaction target (11.5k raw tokens outside the fresh tail are below the 20k leaf chunk)",
+      true,
+    ],
+  ] as const)("reports manual compaction reason %s", async (reason, message, statusNotice) => {
+    vi.mocked(compactEmbeddedAgentSession).mockResolvedValueOnce({
+      ok: false,
+      compacted: false,
+      reason,
+    });
+    const result = await handleCompactCommand(compactParams(), true);
+    expect(result?.reply?.text).toBe(`⚙️ Compaction ${message} • Context 12.1k`);
+    if (statusNotice) {
+      expect(result?.reply?.isStatusNotice).toBe(true);
+    }
+    expect(vi.mocked(incrementCompactionCount)).not.toHaveBeenCalled();
+  });
+
+  it("reports an agent compaction that is not confirmed as sent, without counting it", async () => {
+    vi.mocked(compactEmbeddedAgentSession).mockResolvedValueOnce({
       ok: true,
       compacted: false,
+      compactionKind: "native-harness",
+      reason: "Antigravity does not confirm compaction; the new size shows after your next message",
+      result: { tokensBefore: 154_000, details: { backend: "acpx", pending: true } },
     });
-    resolveSessionAgentIdMock.mockReturnValue("target");
-
-    await handleCompactCommand(
-      {
-        ...buildCompactParams("/compact", {
-          commands: { text: true },
-          channels: { whatsapp: { allowFrom: ["*"] } },
-          session: { store: "/tmp/openclaw-session-store.json" },
-        } as OpenClawConfig),
-        agentId: "main",
-        sessionKey: "agent:target:whatsapp:direct:12345",
-        sessionEntry: {
-          sessionId: "session-1",
-          updatedAt: Date.now(),
-        },
-      } as HandleCommandsParams,
-      true,
+    const result = await handleCompactCommand(compactParams(), true);
+    expect(result?.reply?.text).toBe(
+      "⚙️ Compaction sent: Antigravity does not confirm compaction; the new size shows after your next message • Context 12.1k",
     );
-
-    expect(resolveSessionAgentIdMock).toHaveBeenCalledWith({
-      sessionKey: "agent:target:whatsapp:direct:12345",
-      config: expect.any(Object),
-    });
-    expect(vi.mocked(resolveSessionFilePathOptions)).toHaveBeenCalledWith({
-      agentId: "target",
-      storePath: undefined,
-    });
+    expect(formatContextUsageShort).toHaveBeenLastCalledWith(154_000, null);
+    expect(result?.sessionCompaction).toMatchObject({ compacted: false });
+    expect(vi.mocked(incrementCompactionCount)).not.toHaveBeenCalled();
   });
 
-  it("uses the canonical session agent directory for compaction runtime inputs", async () => {
-    vi.mocked(compactEmbeddedPiSession).mockResolvedValueOnce({
-      ok: true,
-      compacted: false,
+  it("targets the persisted native CLI session for manual compaction", async () => {
+    const cwd = path.resolve("task-repo");
+    const workspaceDir = path.resolve("agent-workspace");
+    const cfg = { ...compactCommandConfig, agents: { defaults: { cwd, workspace: workspaceDir } } };
+    cliBackendsTesting.setDepsForTest({
+      resolveRuntimeCliBackends: () => [cliBackend()] as never,
     });
-    resolveSessionAgentIdMock.mockReturnValue("target");
-    resolveAgentDirMock.mockReturnValue("/tmp/target-agent");
-
-    await handleCompactCommand(
-      {
-        ...buildCompactParams("/compact", {
-          commands: { text: true },
-          channels: { whatsapp: { allowFrom: ["*"] } },
-        } as OpenClawConfig),
-        agentId: "main",
-        agentDir: "/tmp/main-agent",
-        sessionKey: "agent:target:whatsapp:direct:12345",
-        sessionEntry: {
-          sessionId: "session-1",
-          updatedAt: Date.now(),
-        },
-      } as HandleCommandsParams,
-      true,
-    );
-
-    expect(vi.mocked(compactEmbeddedPiSession)).toHaveBeenCalledWith(
-      expect.objectContaining({
-        agentDir: "/tmp/target-agent",
-      }),
-    );
-    expect(resolveAgentDirMock).toHaveBeenCalledWith(expect.any(Object), "target");
-  });
-
-  it("prefers the target session entry for compaction runtime metadata", async () => {
-    vi.mocked(compactEmbeddedPiSession).mockResolvedValueOnce({
-      ok: true,
-      compacted: false,
-    });
-
-    await handleCompactCommand(
-      {
-        ...buildCompactParams("/compact", {
-          commands: { text: true },
-          channels: { whatsapp: { allowFrom: ["*"] } },
-        } as OpenClawConfig),
-        sessionKey: "agent:target:whatsapp:direct:12345",
-        sessionEntry: {
-          sessionId: "wrapper-session",
-          updatedAt: Date.now(),
-          groupId: "wrapper-group",
-          groupChannel: "#wrapper",
-          space: "wrapper-space",
-          spawnedBy: "agent:wrapper",
-          skillsSnapshot: { prompt: "wrapper", skills: [] },
-          contextTokens: 111,
-        },
-        sessionStore: {
-          "agent:target:whatsapp:direct:12345": {
-            sessionId: "target-session",
-            updatedAt: Date.now(),
-            groupId: "target-group",
-            groupChannel: "#target",
-            space: "target-space",
-            spawnedBy: "agent:target-parent",
-            skillsSnapshot: { prompt: "target", skills: [] },
-            contextTokens: 222,
-          },
-        },
-      } as HandleCommandsParams,
-      true,
-    );
-
-    expect(vi.mocked(compactEmbeddedPiSession)).toHaveBeenCalledWith(
-      expect.objectContaining({
-        sessionId: "target-session",
-        groupId: "target-group",
-        groupChannel: "#target",
-        groupSpace: "target-space",
-        spawnedBy: "agent:target-parent",
-        skillsSnapshot: { prompt: "target", skills: [] },
-      }),
-    );
-  });
-
-  it("prefers the target session entry when incrementing compaction count", async () => {
-    vi.mocked(compactEmbeddedPiSession).mockResolvedValueOnce({
+    vi.mocked(compactEmbeddedAgentSession).mockResolvedValueOnce({
       ok: true,
       compacted: true,
+      compactionKind: "native-harness",
       result: {
-        summary: "compacted",
-        firstKeptEntryId: "first-kept",
+        summary: "",
+        firstKeptEntryId: "",
         tokensBefore: 999,
-        tokensAfter: 321,
+        details: { completed: true },
       },
     });
 
+    const result = await handleCompactCommand(
+      compactParams({
+        cfg,
+        workspaceDir,
+        provider: "anthropic",
+        sessionEntry: {
+          sessionId: "cli-session",
+          updatedAt: Date.now(),
+          totalTokens: 999,
+          totalTokensFresh: true,
+          cliSessionBindings: {
+            "claude-cli": { sessionId: "native-claude-session" },
+          },
+        },
+      }),
+      true,
+    );
+
+    expect(requireCompactEmbeddedAgentSessionCall()).toMatchObject({
+      agentHarnessId: "claude-cli",
+      cliSessionId: "native-claude-session",
+      cwd,
+      workspaceDir,
+      trigger: "manual",
+    });
+    expect(requireResolveSessionAgentIdCall().sessionKey).toBe("agent:main:main");
+    expect(requireResolveAgentDirCall()).toEqual([cfg, "main"]);
+    expect(incrementCompactionCount).toHaveBeenCalledOnce();
+    expect(requireIncrementCompactionCountCall().compactionKind).toBe("native-harness");
+    expect(requireIncrementCompactionCountCall().tokensAfter).toBeUndefined();
+    expect(formatContextUsageShort).toHaveBeenLastCalledWith(null, null);
+    expect(result?.reply?.text).toContain("Compaction finished (resulting context unknown) •");
+    expect(result?.reply?.text).not.toContain("undefined");
+  });
+
+  it("uses the model picker runtime for OpenAI (#117470)", async () => {
+    cliBackendsTesting.setDepsForTest({
+      resolveRuntimeCliBackends: () =>
+        [cliBackend(), cliBackend("copilot", "github-copilot")] as never,
+      resolvePluginSetupCliBackend: () => {
+        throw new Error("manual compaction attempted synchronous CLI setup discovery");
+      },
+    });
+    vi.mocked(compactEmbeddedAgentSession).mockResolvedValueOnce({
+      ok: false,
+      compacted: false,
+      reason: "runtime ownership probe",
+    });
+
     await handleCompactCommand(
       {
-        ...buildCompactParams("/compact", {
-          commands: { text: true },
-          channels: { whatsapp: { allowFrom: ["*"] } },
-        } as OpenClawConfig),
-        sessionKey: "agent:target:whatsapp:direct:12345",
+        ...buildCompactParams("/compact", compactCommandConfig),
+        provider: "openai",
         sessionEntry: {
-          sessionId: "wrapper-session",
+          sessionId: "picker-session",
           updatedAt: Date.now(),
-        },
-        sessionStore: {
-          "agent:target:whatsapp:direct:12345": {
-            sessionId: "target-session",
-            updatedAt: Date.now(),
-          },
+          agentHarnessId: "codex",
         },
       } as HandleCommandsParams,
       true,
     );
 
-    expect(vi.mocked(incrementCompactionCount)).toHaveBeenCalledWith(
-      expect.objectContaining({
-        sessionEntry: expect.objectContaining({
-          sessionId: "target-session",
-        }),
-        tokensAfter: 321,
-      }),
-    );
+    expect(requireCompactEmbeddedAgentSessionCall().agentHarnessId).toBe("codex");
+  });
+
+  it("explains a refusal trim and how to continue after manual compaction", async () => {
+    vi.mocked(compactEmbeddedAgentSession).mockResolvedValueOnce({
+      ok: true,
+      compacted: true,
+      result: {
+        tokensBefore: 80_000,
+        tokensAfter: 2_000,
+        details: { readFiles: [], modifiedFiles: [], qualityDegraded: true, summaryRefused: true },
+      },
+    });
+    const result = await handleCompactCommand(compactParams(), true);
+    expect(result?.reply?.text).toContain("Context trimmed because the summarizer refused");
+    expect(result?.reply?.text).toContain("Resend essential older details");
+    expect(result?.sessionCompaction?.compacted).toBe(true);
+  });
+
+  it("forwards the routed account id from the command context", async () => {
+    // Group session keys lack account identity; forward the prompt preparation account.
+    vi.mocked(compactEmbeddedAgentSession).mockResolvedValueOnce({ ok: true, compacted: false });
+    const params = compactParams({
+      provider: "anthropic",
+      model: "claude-opus-4-6",
+      contextTokens: 200_000,
+      sessionEntry: { sessionId: "session", updatedAt: Date.now() },
+    });
+    params.ctx.AccountId = "work";
+    params.ctx.ConversationRoutePeerId = "peer";
+    params.ctx.ChatType = "direct";
+
+    await handleCompactCommand(params, true);
+
+    expect(requireCompactEmbeddedAgentSessionCall()).toMatchObject({
+      agentAccountId: "work",
+      conversationRoutePeerId: "peer",
+      chatType: "direct",
+    });
   });
 });

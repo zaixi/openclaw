@@ -1,133 +1,179 @@
-import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { MediaFetchError } from "openclaw/plugin-sdk/media-runtime";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
-const getMessageContentMock = vi.hoisted(() => vi.fn());
-const saveMediaBufferMock = vi.hoisted(() => vi.fn());
+const fetchMock = vi.hoisted(() => vi.fn<typeof fetch>());
+const delayMock = vi.hoisted(() => vi.fn());
+const saveMediaStreamMock = vi.hoisted(() => vi.fn());
+vi.mock("node:timers/promises", () => ({ setTimeout: delayMock }));
+const savedMedia = { path: "/saved-media", contentType: "image/jpeg" };
+const maxBytes = 10 * 1024 * 1024;
+function responseBody(start: UnderlyingDefaultSource<Uint8Array>["start"]) {
+  return new Response(new ReadableStream<Uint8Array>({ start }));
+}
+function cancellableResponse(status: number) {
+  const cancel = vi.fn();
+  return { response: new Response(new ReadableStream<Uint8Array>({ cancel }), { status }), cancel };
+}
 
-vi.mock("@line/bot-sdk", () => ({
-  messagingApi: {
-    MessagingApiBlobClient: class {
-      getMessageContent(messageId: string) {
-        return getMessageContentMock(messageId);
-      }
-    },
-  },
-}));
-
-vi.mock("openclaw/plugin-sdk/runtime-env", () => ({
-  createSubsystemLogger: () => {
-    const logger = {
-      debug: () => {},
-      info: () => {},
-      warn: () => {},
-      error: () => {},
-      child: () => logger,
-    };
-    return logger;
-  },
-  logVerbose: () => {},
-}));
-
-vi.mock("openclaw/plugin-sdk/media-store", () => ({
-  saveMediaBuffer: saveMediaBufferMock,
-}));
+// mock-isolation: Consume synthetic streams without writing to the real media store.
+vi.mock("openclaw/plugin-sdk/media-store", () => ({ saveMediaStream: saveMediaStreamMock }));
 
 let downloadLineMedia: typeof import("./download.js").downloadLineMedia;
+let isRetryable: typeof import("./download.js").isRetryableLineInboundMediaError;
 
-async function* chunks(parts: Buffer[]): AsyncGenerator<Buffer> {
-  for (const part of parts) {
-    yield part;
+async function downloadError(id: string) {
+  const err = await downloadLineMedia(id, "token").catch((e: unknown) => e);
+  if (!(err instanceof MediaFetchError)) {
+    throw new Error("expected a MediaFetchError");
   }
+  return err;
 }
 
 describe("downloadLineMedia", () => {
   beforeAll(async () => {
-    ({ downloadLineMedia } = await import("./download.js"));
+    ({ downloadLineMedia, isRetryableLineInboundMediaError: isRetryable } =
+      await import("./download.js"));
   });
+
+  afterAll(() => {
+    vi.doUnmock("node:timers/promises");
+    vi.doUnmock("openclaw/plugin-sdk/media-store");
+    vi.unstubAllGlobals();
+    vi.resetModules();
+  });
+
+  afterEach(() => vi.useRealTimers());
 
   beforeEach(() => {
-    vi.restoreAllMocks();
-    getMessageContentMock.mockReset();
-    saveMediaBufferMock.mockReset();
-    saveMediaBufferMock.mockImplementation(
-      async (_buffer: Buffer, contentType?: string, subdir?: string) => ({
-        path: `/home/user/.openclaw/media/${subdir ?? "unknown"}/saved-media`,
-        contentType,
-      }),
-    );
-  });
-
-  it("persists inbound media with the shared media store", async () => {
-    const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0x00]);
-    getMessageContentMock.mockResolvedValueOnce(chunks([jpeg]));
-
-    const result = await downloadLineMedia("mid-jpeg", "token");
-
-    expect(saveMediaBufferMock).toHaveBeenCalledTimes(1);
-    const call = saveMediaBufferMock.mock.calls[0];
-    expect((call?.[0] as Buffer).equals(jpeg)).toBe(true);
-    expect(call?.[1]).toBe("image/jpeg");
-    expect(call?.[2]).toBe("inbound");
-    expect(call?.[3]).toBe(10 * 1024 * 1024);
-    expect(result).toEqual({
-      path: "/home/user/.openclaw/media/inbound/saved-media",
-      contentType: "image/jpeg",
-      size: jpeg.length,
+    vi.stubGlobal("fetch", fetchMock);
+    fetchMock.mockReset();
+    delayMock.mockReset().mockResolvedValue(undefined);
+    saveMediaStreamMock.mockReset().mockImplementation(async (stream: AsyncIterable<Buffer>) => {
+      for await (const chunk of stream) {
+        void chunk; // Drain through EOF so body errors and cleanup remain observable.
+      }
+      return savedMedia;
     });
   });
 
-  it("does not pass the external messageId to saveMediaBuffer", async () => {
-    const messageId = "a/../../../../etc/passwd";
-    const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0x00]);
-    getMessageContentMock.mockResolvedValueOnce(chunks([jpeg]));
+  it.each([undefined, "voice-note.m4a"])(
+    "saves media safely with filename %s",
+    async (originalFilename) => {
+      const messageId = "a/../../../../etc/passwd";
+      fetchMock.mockResolvedValueOnce(new Response("unknown-audio-bytes"));
+      const result = await downloadLineMedia(messageId, "token", maxBytes, {
+        originalFilename,
+      });
 
-    const result = await downloadLineMedia(messageId, "token");
+      expect(fetchMock.mock.calls[0]?.[0]).toBe(
+        "https://api-data.line.me/v2/bot/message/a%2F..%2F..%2F..%2F..%2Fetc%2Fpasswd/content",
+      );
+      expect(result).toEqual(savedMedia);
+      expect(saveMediaStreamMock.mock.calls[0]?.slice(3)).toEqual([maxBytes, originalFilename]);
+      expect(saveMediaStreamMock.mock.calls[0]?.join("\n")).not.toContain(messageId);
+    },
+  );
 
-    expect(result.size).toBe(jpeg.length);
-    expect(result.contentType).toBe("image/jpeg");
-    for (const arg of saveMediaBufferMock.mock.calls[0] ?? []) {
-      if (typeof arg === "string") {
-        expect(arg).not.toContain(messageId);
-      }
+  it.each([202, 404])("cancels HTTP %s without masking the error", async (status) => {
+    const attempts = Array.from({ length: status === 202 ? 6 : 1 }, () =>
+      cancellableResponse(status),
+    );
+    if (status === 404) {
+      attempts[0]!.cancel.mockRejectedValueOnce(new Error("cancel failed"));
+    }
+    for (const attempt of attempts) {
+      fetchMock.mockResolvedValueOnce(attempt.response);
+    }
+
+    const err = await downloadError("mid-unavailable");
+    expect(err).toMatchObject({ code: "http_error", status });
+    expect(isRetryable(err)).toBe(status === 202);
+    expect(delayMock.mock.calls.map((call) => call[0])).toEqual(
+      status === 202 ? [500, 1000, 2000, 4000, 4000] : [],
+    );
+    for (const attempt of attempts) {
+      expect(attempt.cancel).toHaveBeenCalledTimes(1);
+    }
+    expect(saveMediaStreamMock).not.toHaveBeenCalled();
+  });
+
+  it.each(["network", "stream"])("propagates a %s failure for durable retry", async (stage) => {
+    const cause = new Error(`${stage} reset`);
+    if (stage === "network") {
+      fetchMock.mockRejectedValueOnce(cause);
+    } else {
+      fetchMock.mockResolvedValueOnce(responseBody((controller) => controller.error(cause)));
+    }
+    const err = await downloadError(`mid-${stage}`);
+    expect(err.code).toBe("fetch_failed");
+    expect(err.cause).toBe(cause);
+    expect(isRetryable(err)).toBe(true);
+    if (stage === "network") {
+      expect(saveMediaStreamMock).not.toHaveBeenCalled();
     }
   });
 
-  it("rejects oversized media before invoking saveMediaBuffer", async () => {
-    getMessageContentMock.mockResolvedValueOnce(chunks([Buffer.alloc(4), Buffer.alloc(4)]));
+  it.each(["headers", "body"])("bounds stalled %s and permits retry", async (stage) => {
+    let stalledBody: ReadableStreamDefaultController<Uint8Array> | undefined;
+    let stalledResponse: Response | undefined;
+    let requestSignal: AbortSignal | undefined;
+    fetchMock.mockImplementationOnce(async (_input, init) => {
+      requestSignal = init?.signal ?? undefined;
+      if (stage === "headers") {
+        return await new Promise<Response>((_resolve, reject) => {
+          requestSignal?.addEventListener("abort", () => reject(new Error("fetch aborted")), {
+            once: true,
+          });
+        });
+      }
+      stalledResponse = responseBody((controller) => {
+        stalledBody = controller;
+        controller.enqueue(Buffer.from("partial"));
+        init?.signal?.addEventListener("abort", () => controller.error(init.signal?.reason), {
+          once: true,
+        });
+      });
+      return stalledResponse;
+    });
 
-    await expect(downloadLineMedia("mid", "token", 7)).rejects.toThrow(/Media exceeds/i);
-    expect(saveMediaBufferMock).not.toHaveBeenCalled();
+    vi.useFakeTimers();
+    let atDeadline: MediaFetchError | undefined;
+    const pending = downloadError("mid-body-stall").then((err) => {
+      atDeadline = err;
+      return err;
+    });
+    const started = stage === "body" ? saveMediaStreamMock : fetchMock;
+    await vi.waitFor(() => expect(started).toHaveBeenCalledTimes(1));
+    await vi.advanceTimersByTimeAsync(15_000);
+    await Promise.resolve();
+    const observedAtDeadline = atDeadline;
+    if (!atDeadline) {
+      stalledBody?.error(new Error("pre-fix test cleanup"));
+    }
+    const err = await pending;
+
+    expect(observedAtDeadline).toBe(err);
+    expect(err.code).toBe("fetch_failed");
+    expect(err.message).toMatch(/did not download within 15 seconds/i);
+    expect(err).toBe(requestSignal?.reason);
+    expect(requestSignal?.aborted).toBe(true);
+    if (stage === "body") {
+      expect(stalledResponse?.body?.locked).toBe(false);
+    } else {
+      expect(saveMediaStreamMock).not.toHaveBeenCalled();
+    }
+    expect(isRetryable(err)).toBe(true);
+
+    fetchMock.mockResolvedValueOnce(new Response("healthy retry"));
+    await expect(downloadLineMedia("mid-body-stall", "token")).resolves.toEqual(savedMedia);
   });
 
-  it("classifies M4A ftyp major brand as audio/mp4", async () => {
-    const m4aHeader = Buffer.from([
-      0x00, 0x00, 0x00, 0x1c, 0x66, 0x74, 0x79, 0x70, 0x4d, 0x34, 0x41, 0x20,
-    ]);
-    getMessageContentMock.mockResolvedValueOnce(chunks([m4aHeader]));
-
-    const result = await downloadLineMedia("mid-audio", "token");
-
-    expect(result.contentType).toBe("audio/mp4");
-    expect(saveMediaBufferMock.mock.calls[0]?.[1]).toBe("audio/mp4");
-    expect(saveMediaBufferMock.mock.calls[0]?.[2]).toBe("inbound");
-  });
-
-  it("detects MP4 video from ftyp major brand (isom)", async () => {
-    const mp4 = Buffer.from([
-      0x00, 0x00, 0x00, 0x1c, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d,
-    ]);
-    getMessageContentMock.mockResolvedValueOnce(chunks([mp4]));
-
-    const result = await downloadLineMedia("mid-mp4", "token");
-
-    expect(result.contentType).toBe("video/mp4");
-    expect(saveMediaBufferMock.mock.calls[0]?.[1]).toBe("video/mp4");
-  });
-
-  it("propagates media store failures", async () => {
-    const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0x00]);
-    getMessageContentMock.mockResolvedValueOnce(chunks([jpeg]));
-    saveMediaBufferMock.mockRejectedValueOnce(new Error("Media exceeds 0MB limit"));
-
-    await expect(downloadLineMedia("mid-bad", "token")).rejects.toThrow(/Media exceeds/i);
+  it("classifies media failures for durable retry", () => {
+    for (const status of [408, 429, 503]) {
+      expect(isRetryable(new MediaFetchError("http_error", "x", { status }))).toBe(true);
+    }
+    expect(isRetryable(new MediaFetchError("fetch_failed", "x"))).toBe(false);
+    expect(isRetryable(new MediaFetchError("max_bytes", "x"))).toBe(false);
+    expect(isRetryable(new Error("Media exceeds 0MB limit"))).toBe(false);
   });
 });

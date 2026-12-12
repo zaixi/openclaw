@@ -1,56 +1,85 @@
+// Covers channel readonly setup fallback audit behavior.
 import { describe, expect, it, vi } from "vitest";
-import type { ChannelPlugin } from "../channels/plugins/types.plugin.js";
 import type { OpenClawConfig } from "../config/config.js";
+import { stubAuditChannelPlugin } from "./audit-channel-test-helpers.js";
 
-const { listReadOnlyChannelPluginsForConfigMock, hasConfiguredChannelsForReadOnlyScopeMock } =
-  vi.hoisted(() => ({
-    listReadOnlyChannelPluginsForConfigMock: vi.fn(),
-    hasConfiguredChannelsForReadOnlyScopeMock: vi.fn(),
-  }));
+type CollectParams = Parameters<
+  typeof import("./audit-channel.js").collectChannelSecurityFindingsCore
+>[0];
 
+const {
+  collectChannelSecurityFindingsMock,
+  listReadOnlyChannelPluginsForConfigMock,
+  hasConfiguredChannelsForReadOnlyScopeMock,
+} = vi.hoisted(() => ({
+  collectChannelSecurityFindingsMock: vi.fn(async (_params: CollectParams) => [
+    {
+      checkId: "channels.telegram.setup_fallback_audited",
+      severity: "warn",
+      title: "Telegram setup fallback audited",
+    },
+  ]),
+  listReadOnlyChannelPluginsForConfigMock: vi.fn(),
+  hasConfiguredChannelsForReadOnlyScopeMock: vi.fn(),
+}));
+
+// mock-isolation: Setup-fallback routing excludes unrelated plugin-contract and workspace flag discovery.
+vi.mock("./dangerous-config-flags.js", () => ({
+  collectEnabledInsecureOrDangerousFlags: (_configForTest: OpenClawConfig): string[] => [],
+}));
+
+// mock-isolation: Audit fixtures control setup fallback without loading real channel accounts.
 vi.mock("../channels/plugins/read-only.js", () => ({
-  listReadOnlyChannelPluginsForConfig: (...args: unknown[]) =>
+  listReadOnlyChannelPluginsForConfigAsync: async (...args: unknown[]) =>
     listReadOnlyChannelPluginsForConfigMock(...args),
 }));
 
+// mock-isolation: Audit fixtures control channel presence without inspecting persisted plugin state.
 vi.mock("../plugins/channel-plugin-ids.js", () => ({
-  hasConfiguredChannelsForReadOnlyScope: (...args: unknown[]) =>
+  hasConfiguredChannelsForReadOnlyScopeAsync: async (...args: unknown[]) =>
     hasConfiguredChannelsForReadOnlyScopeMock(...args),
-  resolveConfiguredChannelPluginIds: () => [],
+  resolveConfiguredChannelPluginIdsAsync: async () => [],
 }));
 
-const { runSecurityAudit } = await import("./audit.js");
+// mock-isolation: Capture delegated setup-fallback plugins without invoking real channel security collectors.
+vi.mock("./audit-channel.collect.runtime.js", () => ({
+  collectChannelSecurityFindings: collectChannelSecurityFindingsMock,
+}));
+
+const collectNoFindings = vi.hoisted(() => vi.fn(() => []));
+vi.mock("./audit.nondeep.runtime.js", () => ({
+  collectAttackSurfaceSummaryFindings: collectNoFindings,
+  collectCrossAgentSessionAccessFindings: collectNoFindings,
+  collectExposureMatrixFindings: collectNoFindings,
+  collectGatewayHttpNoAuthFindings: collectNoFindings,
+  collectGatewayHttpSessionKeyOverrideFindings: collectNoFindings,
+  collectHooksHardeningFindings: collectNoFindings,
+  collectLikelyMultiUserSetupFindings: collectNoFindings,
+  collectMinimalProfileOverrideFindings: collectNoFindings,
+  collectNodeDangerousAllowCommandFindings: collectNoFindings,
+  collectNodeDenyCommandPatternFindings: collectNoFindings,
+  collectSandboxDangerousConfigFindings: collectNoFindings,
+  collectSandboxDockerNoopFindings: collectNoFindings,
+  collectSecretsInConfigFindings: collectNoFindings,
+  collectSmallModelRiskFindings: collectNoFindings,
+  collectSyncedFolderFindings: collectNoFindings,
+  readConfigSnapshotForAudit: vi.fn(async () => null),
+}));
+
+const { runSecurityAuditCore } = await import("./audit.js");
 
 describe("security audit channel read-only setup fallback", () => {
-  it("uses setup fallback plugins so bundled channel security adapters are audited", async () => {
-    const plugin = {
+  it("passes setup fallback plugins to channel security collection", async () => {
+    const plugin = stubAuditChannelPlugin({
       id: "telegram",
-      meta: {
-        id: "telegram",
-        label: "Telegram",
-        selectionLabel: "Telegram",
-        docsPath: "/channels/telegram",
-        blurb: "Test",
-      },
-      capabilities: { chatTypes: ["direct"] },
-      config: {
-        listAccountIds: () => ["default"],
-        inspectAccount: () => ({ enabled: true, configured: true }),
-        resolveAccount: () => ({}),
-        isEnabled: () => true,
-        isConfigured: () => true,
-      },
-      security: {
-        resolveDmPolicy: () => ({
-          policy: "open",
-          allowFrom: ["*"],
-          policyPath: "channels.telegram.dmPolicy",
-          allowFromPath: "channels.telegram.",
-          approveHint: "approve",
-        }),
-      },
-    } satisfies ChannelPlugin;
+      label: "Telegram",
+      commands: undefined,
+      collectAuditFindings: undefined,
+      inspectAccount: () => ({ enabled: true, configured: true }),
+      resolveAccount: () => ({}),
+    });
     const cfg = {
+      agents: { entries: { main: {} } },
       session: { dmScope: "main" },
       channels: { telegram: { enabled: true } },
     } satisfies OpenClawConfig;
@@ -58,26 +87,25 @@ describe("security audit channel read-only setup fallback", () => {
     hasConfiguredChannelsForReadOnlyScopeMock.mockReturnValue(true);
     listReadOnlyChannelPluginsForConfigMock.mockReturnValue([plugin]);
 
-    const report = await runSecurityAudit({
+    const report = await runSecurityAuditCore({
       config: cfg,
       sourceConfig: cfg,
       includeFilesystem: false,
-      includeChannelSecurity: true,
       loadPluginSecurityCollectors: false,
     });
 
-    expect(listReadOnlyChannelPluginsForConfigMock).toHaveBeenCalledWith(
-      cfg,
-      expect.objectContaining({
-        includePersistedAuthState: true,
-        includeSetupRuntimeFallback: true,
-      }),
-    );
-    expect(report.findings).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({ checkId: "channels.telegram.dm.open" }),
-        expect.objectContaining({ checkId: "channels.telegram.dm.scope_main_multiuser" }),
-      ]),
+    const readOnlyPluginCall = listReadOnlyChannelPluginsForConfigMock.mock.calls[0];
+    expect(readOnlyPluginCall?.[0]).toBe(cfg);
+    expect(readOnlyPluginCall?.[1]).toMatchObject({
+      includePersistedAuthState: true,
+      includeSetupFallbackPlugins: true,
+    });
+    const collectParams = collectChannelSecurityFindingsMock.mock.calls[0]?.[0];
+    expect(collectParams?.cfg).toBe(cfg);
+    expect(collectParams?.sourceConfig).toBe(cfg);
+    expect(collectParams?.plugins).toStrictEqual([plugin]);
+    expect(report.findings.map((finding) => finding.checkId)).toContain(
+      "channels.telegram.setup_fallback_audited",
     );
   });
 });

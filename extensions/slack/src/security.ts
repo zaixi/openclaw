@@ -1,14 +1,28 @@
 import { createScopedDmSecurityResolver } from "openclaw/plugin-sdk/channel-config-helpers";
-import { createOpenProviderConfiguredRouteWarningCollector } from "openclaw/plugin-sdk/channel-policy";
+import type { ChannelPlugin } from "openclaw/plugin-sdk/channel-core";
+import { identityEntryAuthenticationClassifier } from "openclaw/plugin-sdk/channel-ingress-runtime";
+import {
+  createConditionalWarningCollector,
+  createOpenProviderConfiguredRouteWarningCollector,
+} from "openclaw/plugin-sdk/channel-policy";
 import { createLazyRuntimeModule } from "openclaw/plugin-sdk/lazy-runtime";
-import type { ResolvedSlackAccount } from "./accounts.js";
-import type { ChannelPlugin } from "./channel-api.js";
+import {
+  resolveSlackAccountAllowFrom,
+  resolveSlackAccountDmPolicy,
+  type ResolvedSlackAccount,
+} from "./accounts.js";
+import { slackIngressIdentity } from "./monitor/ingress-identity.js";
 
 const resolveSlackDmPolicy = createScopedDmSecurityResolver<ResolvedSlackAccount>({
   channelKey: "slack",
-  resolvePolicy: (account) => account.dm?.policy,
-  resolveAllowFrom: (account) => account.dm?.allowFrom,
-  allowFromPathSuffix: "dm.",
+  resolvePolicy: (account) => account.config.dmPolicy,
+  resolveAllowFrom: (account) => account.config.allowFrom,
+  resolveAccess: ({ cfg, account }) => ({
+    dmPolicy: resolveSlackAccountDmPolicy({ cfg, accountId: account.accountId }),
+    allowFrom: resolveSlackAccountAllowFrom({ cfg, accountId: account.accountId }),
+  }),
+  policyPathSuffix: "dmPolicy",
+  classifyEntryAuthentication: identityEntryAuthenticationClassifier(slackIngressIdentity),
   normalizeEntry: (raw) =>
     raw
       .trim()
@@ -35,12 +49,18 @@ const collectSlackSecurityWarnings =
         'Set channels.slack.groupPolicy="allowlist" and configure channels.slack.channels',
     },
   });
+const collectSlackSecurityFindings = createConditionalWarningCollector.findings({
+  collectWarnings: collectSlackSecurityWarnings,
+  checkId: "channels.slack.groups.open",
+  severity: "warn",
+  title: "Slack security warning",
+});
 
 const loadSlackSecurityAuditModule = createLazyRuntimeModule(() => import("./security-audit.js"));
 
 export const slackSecurityAdapter = {
   resolveDmPolicy: resolveSlackDmPolicy,
-  collectWarnings: collectSlackSecurityWarnings,
+  collectWarnings: collectSlackSecurityFindings,
   collectAuditFindings: async (params) => {
     const { collectSlackSecurityAuditFindings } = await loadSlackSecurityAuditModule();
     return await collectSlackSecurityAuditFindings(params);

@@ -1,216 +1,119 @@
 import fs from "node:fs";
 import os from "node:os";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import path from "node:path";
+import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 
-const runExec = vi.hoisted(() => vi.fn());
-const resolvePreferredOpenClawTmpDirMock = vi.hoisted(() => vi.fn(() => "/tmp/openclaw"));
-const OPENCLAW_TMP_ROOT = "/tmp/openclaw";
-const TRASH_SOURCE = `${OPENCLAW_TMP_ROOT}/demo`;
+const browserUtilsMock = vi.hoisted(() => ({ configDir: "/tmp/openclaw-state" }));
 
-vi.mock("../process/exec.js", () => ({
-  runExec,
+vi.mock("openclaw/plugin-sdk/text-utility-runtime", () => ({
+  get CONFIG_DIR() {
+    return browserUtilsMock.configDir;
+  },
 }));
 
-vi.mock("openclaw/plugin-sdk/temp-path", () => ({
-  resolvePreferredOpenClawTmpDir: resolvePreferredOpenClawTmpDirMock,
-}));
+let movePathToTrash: typeof import("./trash.js").movePathToTrash;
 
-function mockTrashContainer(...suffixes: string[]) {
-  let call = 0;
-  return vi.spyOn(fs, "mkdtempSync").mockImplementation((prefix) => {
-    const suffix = suffixes[call] ?? "secure";
-    call += 1;
-    return `${prefix}${suffix}`;
-  });
+beforeAll(async () => {
+  vi.resetModules();
+  ({ movePathToTrash } = await import("./trash.js"));
+});
+
+afterAll(() => {
+  vi.doUnmock("openclaw/plugin-sdk/text-utility-runtime");
+  vi.resetModules();
+});
+
+let testRoot = "";
+let configDir = "";
+let trashDir = "";
+
+function write(target: string, contents: string) {
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.writeFileSync(target, contents);
+  return target;
+}
+function profile(dir: string, contents = "outside profile") {
+  write(path.join(dir, "Preferences"), contents);
+  return dir;
+}
+function expectOutsideProfile(dir: string) {
+  expect(fs.lstatSync(dir).isDirectory()).toBe(true);
+  expect(fs.readFileSync(path.join(dir, "Preferences"), "utf8")).toBe("outside profile");
+}
+function expectForbidden(target: string) {
+  return expect(movePathToTrash(target)).rejects.toThrow(
+    "Refusing to trash path outside allowed roots",
+  );
 }
 
-describe("browser trash", () => {
-  beforeEach(() => {
-    vi.restoreAllMocks();
-    runExec.mockReset();
-    resolvePreferredOpenClawTmpDirMock.mockReset();
-    resolvePreferredOpenClawTmpDirMock.mockReturnValue("/tmp/openclaw");
-    vi.spyOn(Date, "now").mockReturnValue(123);
-    vi.spyOn(os, "homedir").mockReturnValue("/home/test");
-    vi.spyOn(os, "tmpdir").mockReturnValue("/tmp");
-    vi.spyOn(fs, "lstatSync").mockReturnValue({
-      isDirectory: () => true,
-      isSymbolicLink: () => false,
-    } as fs.Stats);
-    vi.spyOn(fs.realpathSync, "native").mockImplementation((candidate) => String(candidate));
-  });
+beforeEach(() => {
+  vi.restoreAllMocks();
+  testRoot = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-browser-")));
+  configDir = path.join(testRoot, "state");
+  const homeDir = path.join(testRoot, "home", "test");
+  trashDir = path.join(homeDir, ".Trash");
+  browserUtilsMock.configDir = configDir;
+  fs.mkdirSync(configDir, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(trashDir, { recursive: true, mode: 0o700 });
+  vi.spyOn(os, "homedir").mockReturnValue(homeDir);
+});
 
-  it("moves paths to a reserved user trash container without invoking a PATH-resolved command", async () => {
-    const { movePathToTrash } = await import("./trash.js");
-    const mkdirSync = vi.spyOn(fs, "mkdirSync").mockImplementation(() => undefined);
-    const mkdtempSync = mockTrashContainer("secure");
-    const renameSync = vi.spyOn(fs, "renameSync").mockImplementation(() => undefined);
-    const cpSync = vi.spyOn(fs, "cpSync");
-    const rmSync = vi.spyOn(fs, "rmSync");
+afterEach(() => {
+  vi.restoreAllMocks();
+  if (testRoot) {
+    fs.rmSync(testRoot, { recursive: true, force: true });
+  }
+});
 
-    await expect(movePathToTrash(TRASH_SOURCE)).resolves.toBe(
-      "/home/test/.Trash/demo-123-secure/demo",
-    );
-    expect(runExec).not.toHaveBeenCalled();
-    expect(mkdirSync).toHaveBeenCalledWith("/home/test/.Trash", {
-      recursive: true,
-      mode: 0o700,
-    });
-    expect(mkdtempSync).toHaveBeenCalledWith("/home/test/.Trash/demo-123-");
-    expect(renameSync).toHaveBeenCalledWith(TRASH_SOURCE, "/home/test/.Trash/demo-123-secure/demo");
-    expect(cpSync).not.toHaveBeenCalled();
-    expect(rmSync).not.toHaveBeenCalled();
-  });
+it("allows managed browser data under a configured state directory outside home", async () => {
+  const target = profile(path.join(configDir, "browser", "constructor"), "profile data");
 
-  it("uses the resolved trash directory for reserved destinations", async () => {
-    const { movePathToTrash } = await import("./trash.js");
-    vi.spyOn(fs, "mkdirSync").mockImplementation(() => undefined);
-    vi.spyOn(fs.realpathSync, "native").mockImplementation((candidate) => {
-      const value = String(candidate);
-      if (value === "/home/test") {
-        return "/real/home/test";
-      }
-      if (value === "/home/test/.Trash") {
-        return "/real/home/test/.Trash";
-      }
-      return value;
-    });
-    const mkdtempSync = mockTrashContainer("secure");
-    const renameSync = vi.spyOn(fs, "renameSync").mockImplementation(() => undefined);
+  const moved = await movePathToTrash(target);
+  const reservation = path.dirname(moved);
+  expect(path.dirname(reservation)).toBe(trashDir);
+  expect(path.basename(moved)).toBe("constructor");
+  expect(fs.realpathSync.native(moved)).toBe(moved);
+  const reservationStat = fs.lstatSync(reservation);
+  expect(reservationStat.isDirectory()).toBe(true);
+  if (process.platform !== "win32") {
+    expect(reservationStat.mode & 0o777).toBe(0o700);
+  }
+  expect(fs.readFileSync(path.join(moved, "Preferences"), "utf8")).toBe("profile data");
+  expect(fs.lstatSync(target, { throwIfNoEntry: false })).toBeUndefined();
+});
 
-    await expect(movePathToTrash(TRASH_SOURCE)).resolves.toBe(
-      "/real/home/test/.Trash/demo-123-secure/demo",
-    );
-    expect(mkdtempSync).toHaveBeenCalledWith("/real/home/test/.Trash/demo-123-");
-    expect(renameSync).toHaveBeenCalledWith(
-      TRASH_SOURCE,
-      "/real/home/test/.Trash/demo-123-secure/demo",
-    );
-  });
+it.each([false, true])("rejects paths outside Browser authority (root=%s)", async (root) => {
+  if (root) {
+    browserUtilsMock.configDir = path.parse(testRoot).root;
+  }
+  const target = root
+    ? path.join(testRoot, "outside-root-browser")
+    : path.join(configDir, "credentials", "token.json");
+  await expectForbidden(write(target, "data"));
+});
 
-  it("refuses to trash filesystem roots", async () => {
-    const { movePathToTrash } = await import("./trash.js");
-
-    await expect(movePathToTrash("/")).rejects.toThrow("Refusing to trash root path");
-  });
-
-  it("refuses to trash paths outside allowed roots", async () => {
-    const { movePathToTrash } = await import("./trash.js");
-
-    await expect(movePathToTrash("/etc/openclaw-demo")).rejects.toThrow(
-      "Refusing to trash path outside allowed roots",
-    );
-  });
-
-  it("refuses to use a symlinked trash directory", async () => {
-    const { movePathToTrash } = await import("./trash.js");
-    vi.spyOn(fs, "mkdirSync").mockImplementation(() => undefined);
-    vi.spyOn(fs, "lstatSync").mockImplementation(
-      (candidate) =>
-        ({
-          isDirectory: () => true,
-          isSymbolicLink: () => String(candidate) === "/home/test/.Trash",
-        }) as fs.Stats,
-    );
-
-    await expect(movePathToTrash(TRASH_SOURCE)).rejects.toThrow(
-      "Refusing to use non-directory/symlink trash directory",
-    );
-  });
-
-  it("falls back to copy and remove when rename crosses filesystems", async () => {
-    const { movePathToTrash } = await import("./trash.js");
-    const exdev = Object.assign(new Error("cross-device"), { code: "EXDEV" });
-    vi.spyOn(fs, "mkdirSync").mockImplementation(() => undefined);
-    mockTrashContainer("secure");
-    vi.spyOn(fs, "renameSync").mockImplementation(() => {
-      throw exdev;
-    });
-    const cpSync = vi.spyOn(fs, "cpSync").mockImplementation(() => undefined);
-    const rmSync = vi.spyOn(fs, "rmSync").mockImplementation(() => undefined);
-
-    await expect(movePathToTrash(TRASH_SOURCE)).resolves.toBe(
-      "/home/test/.Trash/demo-123-secure/demo",
-    );
-    expect(cpSync).toHaveBeenCalledWith(TRASH_SOURCE, "/home/test/.Trash/demo-123-secure/demo", {
-      recursive: true,
-      force: false,
-      errorOnExist: true,
-    });
-    expect(rmSync).toHaveBeenCalledWith(TRASH_SOURCE, { recursive: true, force: false });
-  });
-
-  it("retries copy fallback when the copy destination is created concurrently", async () => {
-    const { movePathToTrash } = await import("./trash.js");
-    const exdev = Object.assign(new Error("cross-device"), { code: "EXDEV" });
-    const copyCollision = Object.assign(new Error("copy exists"), {
-      code: "ERR_FS_CP_EEXIST",
-    });
-    vi.spyOn(fs, "mkdirSync").mockImplementation(() => undefined);
-    mockTrashContainer("first", "second");
-    vi.spyOn(fs, "renameSync").mockImplementation(() => {
-      throw exdev;
-    });
-    const cpSync = vi
-      .spyOn(fs, "cpSync")
-      .mockImplementationOnce(() => {
-        throw copyCollision;
-      })
-      .mockImplementation(() => undefined);
-    const rmSync = vi.spyOn(fs, "rmSync").mockImplementation(() => undefined);
-
-    await expect(movePathToTrash(TRASH_SOURCE)).resolves.toBe(
-      "/home/test/.Trash/demo-123-second/demo",
-    );
-    expect(cpSync).toHaveBeenNthCalledWith(
-      1,
-      TRASH_SOURCE,
-      "/home/test/.Trash/demo-123-first/demo",
-      {
-        recursive: true,
-        force: false,
-        errorOnExist: true,
-      },
-    );
-    expect(cpSync).toHaveBeenNthCalledWith(
-      2,
-      TRASH_SOURCE,
-      "/home/test/.Trash/demo-123-second/demo",
-      {
-        recursive: true,
-        force: false,
-        errorOnExist: true,
-      },
-    );
-    expect(rmSync).toHaveBeenCalledTimes(1);
-    expect(Date.now).toHaveBeenCalledTimes(1);
-  });
-
-  it("retries with the same timestamp when the destination is created concurrently", async () => {
-    const { movePathToTrash } = await import("./trash.js");
-    const collision = Object.assign(new Error("exists"), { code: "EEXIST" });
-    vi.spyOn(fs, "mkdirSync").mockImplementation(() => undefined);
-    mockTrashContainer("first", "second");
-    const renameSync = vi
-      .spyOn(fs, "renameSync")
-      .mockImplementationOnce(() => {
-        throw collision;
-      })
-      .mockImplementation(() => undefined);
-
-    await expect(movePathToTrash(TRASH_SOURCE)).resolves.toBe(
-      "/home/test/.Trash/demo-123-second/demo",
-    );
-    expect(renameSync).toHaveBeenNthCalledWith(
-      1,
-      TRASH_SOURCE,
-      "/home/test/.Trash/demo-123-first/demo",
-    );
-    expect(renameSync).toHaveBeenNthCalledWith(
-      2,
-      TRASH_SOURCE,
-      "/home/test/.Trash/demo-123-second/demo",
-    );
-    expect(Date.now).toHaveBeenCalledTimes(1);
-  });
+it.each([false, true])("confines symlink moves (parent=%s)", async (parent) => {
+  const browserDir = path.join(configDir, "browser");
+  const outsideDir = path.join(testRoot, "outside-profile");
+  const outsideTarget = profile(parent ? path.join(outsideDir, "nested", "profile") : outsideDir);
+  fs.mkdirSync(browserDir, { recursive: true });
+  const alias = path.join(browserDir, parent ? "escaped-parent" : "constructor");
+  fs.symlinkSync(outsideDir, alias, "dir");
+  const target = parent ? path.join(alias, "nested", "profile") : alias;
+  let link = alias;
+  if (parent) {
+    await expectForbidden(target);
+    expect(fs.readdirSync(trashDir)).toEqual([]);
+  } else {
+    link = await movePathToTrash(target);
+    expect(fs.lstatSync(link).isSymbolicLink()).toBe(true);
+    expect(fs.lstatSync(target, { throwIfNoEntry: false })).toBeUndefined();
+    expect(fs.readdirSync(outsideDir)).toEqual(["Preferences"]);
+    const reservation = path.dirname(link);
+    expect(path.dirname(reservation)).toBe(trashDir);
+    expect(fs.readdirSync(trashDir)).toEqual([path.basename(reservation)]);
+    expect(fs.readdirSync(reservation)).toEqual([path.basename(target)]);
+  }
+  expect(fs.readlinkSync(link)).toBe(outsideDir);
+  expectOutsideProfile(outsideTarget);
 });

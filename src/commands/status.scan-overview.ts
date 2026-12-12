@@ -1,141 +1,152 @@
+// It collects config, update, gateway, channel, and local agent state before specialized callers add details.
+
+import { realpath } from "node:fs/promises";
+import { readDirectoryIdentity, sameFileIdentity } from "@openclaw/fs-safe/advanced";
+import { measureCliCommandStartup } from "../cli/command-startup-timing.js";
+import type { BestEffortConfigSnapshot } from "../config/io.js";
+import { resolveStateDir } from "../config/state-dir.js";
 import type { OpenClawConfig } from "../config/types.js";
+import { resolveGatewayAuthTokenSourceConflict } from "../gateway/auth-token-source-conflict.js";
 import type { collectChannelStatusIssues as collectChannelStatusIssuesFn } from "../infra/channels-status-issues.js";
 import { resolveOsSummary } from "../infra/os-summary.js";
 import type { UpdateCheckResult } from "../infra/update-check.js";
-import { hasConfiguredChannelsForReadOnlyScope } from "../plugins/channel-plugin-ids.js";
-import type { RuntimeEnv } from "../runtime.js";
+import { applyLoggingConfig } from "../logging/logger.js";
+import { defaultRuntime, type RuntimeEnv } from "../runtime.js";
+import { getAsyncWorkSignal } from "../shared/async-work-scope.js";
+import type { PreparedStatusSessionStores } from "../status/session-stores.js";
+import type { StatusSummary } from "../status/summary.js";
 import type { buildChannelsTable as buildChannelsTableFn } from "./status-all/channels.js";
-import type { getAgentLocalStatuses as getAgentLocalStatusesFn } from "./status.agent-local.js";
+import type {
+  AgentLocalStatusesResult,
+  PreparedStatusLocalSnapshot,
+} from "./status.agent-local.js";
+import {
+  resolveStatusGatewayProbeTimeoutMs,
+  type StatusGatewayProbeBudget,
+} from "./status.gateway-probe-budget.js";
 import {
   buildColdStartStatusSummary,
   createStatusScanCoreBootstrap,
 } from "./status.scan.bootstrap-shared.js";
-import { loadStatusScanCommandConfig } from "./status.scan.config-shared.js";
 import type { GatewayProbeSnapshot } from "./status.scan.shared.js";
 
-let statusScanDepsRuntimeModulePromise:
-  | Promise<typeof import("./status.scan.deps.runtime.js")>
-  | undefined;
-let statusAgentLocalModulePromise: Promise<typeof import("./status.agent-local.js")> | undefined;
-let statusUpdateModulePromise: Promise<typeof import("./status.update.js")> | undefined;
-let statusScanRuntimeModulePromise: Promise<typeof import("./status.scan.runtime.js")> | undefined;
-let gatewayCallModulePromise: Promise<typeof import("../gateway/call.js")> | undefined;
-let statusSummaryModulePromise: Promise<typeof import("./status.summary.js")> | undefined;
-let configModulePromise: Promise<typeof import("../config/config.js")> | undefined;
-let commandConfigResolutionModulePromise:
-  | Promise<typeof import("../cli/command-config-resolution.js")>
-  | undefined;
-let commandSecretTargetsModulePromise:
-  | Promise<typeof import("../cli/command-secret-targets.js")>
-  | undefined;
-
-function loadStatusScanDepsRuntimeModule() {
-  statusScanDepsRuntimeModulePromise ??= import("./status.scan.deps.runtime.js");
-  return statusScanDepsRuntimeModulePromise;
-}
-
-function loadStatusAgentLocalModule() {
-  statusAgentLocalModulePromise ??= import("./status.agent-local.js");
-  return statusAgentLocalModulePromise;
-}
-
-function loadStatusUpdateModule() {
-  statusUpdateModulePromise ??= import("./status.update.js");
-  return statusUpdateModulePromise;
-}
-
-function loadStatusScanRuntimeModule() {
-  statusScanRuntimeModulePromise ??= import("./status.scan.runtime.js");
-  return statusScanRuntimeModulePromise;
-}
-
-function loadGatewayCallModule() {
-  gatewayCallModulePromise ??= import("../gateway/call.js");
-  return gatewayCallModulePromise;
-}
-
-function loadStatusSummaryModule() {
-  statusSummaryModulePromise ??= import("./status.summary.js");
-  return statusSummaryModulePromise;
-}
-
-function loadConfigModule() {
-  configModulePromise ??= import("../config/config.js");
-  return configModulePromise;
-}
-
-function loadCommandConfigResolutionModule() {
-  commandConfigResolutionModulePromise ??= import("../cli/command-config-resolution.js");
-  return commandConfigResolutionModulePromise;
-}
-
-function loadCommandSecretTargetsModule() {
-  commandSecretTargetsModulePromise ??= import("../cli/command-secret-targets.js");
-  return commandSecretTargetsModulePromise;
-}
-
-async function resolveStatusChannelsStatus(params: {
-  cfg: OpenClawConfig;
-  gatewayReachable: boolean;
-  opts: { timeoutMs?: number; all?: boolean };
-  gatewayCallOverrides?: GatewayProbeSnapshot["gatewayCallOverrides"];
-  useGatewayCallOverrides?: boolean;
-}) {
-  if (!params.gatewayReachable) {
-    return null;
-  }
-  const { callGateway } = await loadGatewayCallModule();
-  return await callGateway({
-    config: params.cfg,
-    method: "channels.status",
-    params: {
-      probe: false,
-      timeoutMs: Math.min(8000, params.opts.timeoutMs ?? 10_000),
-    },
-    timeoutMs: Math.min(params.opts.all ? 5000 : 2500, params.opts.timeoutMs ?? 10_000),
-    ...(params.useGatewayCallOverrides === true ? (params.gatewayCallOverrides ?? {}) : {}),
-  }).catch(() => null);
-}
-
 export type StatusScanOverviewResult = {
-  coldStart: boolean;
-  hasConfiguredChannels: boolean;
+  recoveryCopies?: import("./recovery-disk-usage.js").RecoveryDiskUsage;
+  env?: NodeJS.ProcessEnv;
   skipColdStartNetworkChecks: boolean;
   cfg: OpenClawConfig;
   sourceConfig: OpenClawConfig;
+  configDiagnostics: BestEffortConfigSnapshot["configDiagnostics"];
   secretDiagnostics: string[];
   osSummary: ReturnType<typeof resolveOsSummary>;
   tailscaleMode: string;
   tailscaleDns: string | null;
   tailscaleHttpsUrl: string | null;
+  advertisedControlUiLinks?: { httpUrl: string; wsUrl: string };
+  differentGatewayFolders?: { cli: string; gateway: string };
   update: UpdateCheckResult;
-  gatewaySnapshot: Pick<
-    GatewayProbeSnapshot,
-    | "gatewayConnection"
-    | "remoteUrlMissing"
-    | "gatewayMode"
-    | "gatewayProbeAuth"
-    | "gatewayProbeAuthWarning"
-    | "gatewayProbe"
-    | "gatewayReachable"
-    | "gatewaySelf"
-    | "gatewayCallOverrides"
-  >;
+  gatewaySnapshot: GatewayProbeSnapshot;
+  runtimeDegradation:
+    | (Pick<
+        StatusSummary,
+        | "degradedSecretOwners"
+        | "degradedPlugins"
+        | "failedPlugins"
+        | "startupMigrationWarning"
+        | "sessionMaintenanceWarnings"
+        | "modelReasoningWarning"
+        | "installationReplacementWarning"
+        | "utilityModelWarnings"
+        | "childRuntime"
+        | "secretEgressProxy"
+        | "pluginReload"
+        | "sqliteWal"
+        | "databaseStores"
+        | "resources"
+      > &
+        Partial<Pick<StatusSummary, "heartbeat">>)
+    | null;
   channelsStatus: unknown;
   channelIssues: ReturnType<typeof collectChannelStatusIssuesFn>;
   channels: Awaited<ReturnType<typeof buildChannelsTableFn>>;
-  agentStatus: Awaited<ReturnType<typeof getAgentLocalStatusesFn>>;
+  agentStatus: AgentLocalStatusesResult | PreparedStatusLocalSnapshot;
+  sessionStores?: PreparedStatusSessionStores;
 };
 
+async function resolveDifferentGatewayFolders(
+  env: NodeJS.ProcessEnv,
+  { gatewayReachable, gatewayConnection }: GatewayProbeSnapshot,
+  budget: StatusGatewayProbeBudget,
+) {
+  if (
+    !env.OPENCLAW_STATE_DIR?.trim() ||
+    !gatewayReachable ||
+    gatewayConnection.urlSource !== "local loopback"
+  ) {
+    return undefined;
+  }
+  const cli = resolveStateDir(env);
+  const profileEnv = { ...env, OPENCLAW_STATE_DIR: undefined, OPENCLAW_CONFIG_PATH: undefined };
+  const timeoutMs = Math.min(1000, resolveStatusGatewayProbeTimeoutMs(budget));
+  if (!timeoutMs || cli === resolveStateDir(profileEnv)) {
+    return undefined;
+  }
+  const caller = getAsyncWorkSignal();
+  const timeout = AbortSignal.timeout(timeoutMs);
+  const signal = caller ? AbortSignal.any([caller, timeout]) : timeout;
+  try {
+    const { readActiveGatewayLockIdentity } = await import("../infra/gateway-lock.js");
+    const owner = await readActiveGatewayLockIdentity({ env: profileEnv, signal, timeoutMs });
+    const endpoint = new URL(gatewayConnection.url);
+    if (!owner?.stateDir || owner.port !== Number(endpoint.port)) {
+      return undefined;
+    }
+    const gateway = owner.stateDir;
+    const [left, right] = await Promise.all([
+      realpath(cli).then(readDirectoryIdentity),
+      realpath(gateway).then(readDirectoryIdentity),
+    ]);
+    if (!left.ino || !right.ino || sameFileIdentity(left, right)) {
+      return undefined;
+    }
+    const { inspectPortUsage } = await import("../infra/ports-inspect.js");
+    const { listeners } = await inspectPortUsage(owner.port, {
+      probeHosts: [endpoint.hostname],
+      knownRuntimePid: owner.pid,
+      deadlineMs: budget.gatewayProbeDeadlineMs,
+      signal,
+    });
+    if (listeners.length && listeners.every(({ pid }) => pid === owner.pid)) {
+      return { cli, gateway };
+    }
+  } catch {
+    // An unknown folder or listener is not evidence of a mismatch.
+    caller?.throwIfAborted();
+  }
+  return undefined;
+}
+
+/** Collects the common status scan data shared by text, JSON, and status-all commands. */
 export async function collectStatusScanOverview(params: {
+  env?: NodeJS.ProcessEnv;
   commandName: string;
-  opts: { timeoutMs?: number; all?: boolean };
+  opts: StatusGatewayProbeBudget & { all?: boolean; deep?: boolean };
   showSecrets: boolean;
   runtime?: RuntimeEnv;
   allowMissingConfigFastPath?: boolean;
-  resolveHasConfiguredChannels?: (cfg: OpenClawConfig, sourceConfig: OpenClawConfig) => boolean;
+  fetchGitUpdate?: boolean;
+  includeRegistryUpdate?: boolean;
+  resolveHasConfiguredChannels?: (
+    cfg: OpenClawConfig,
+    sourceConfig: OpenClawConfig,
+  ) => boolean | Promise<boolean>;
   includeChannelsData?: boolean;
+  includeLiveChannelStatus?: boolean;
+  includeLocalStatusRpcFallback?: boolean;
+  gatewaySnapshot?: GatewayProbeSnapshot;
+  includeChannelSetupRuntimeFallback?: boolean;
   useGatewayCallOverridesForChannelsStatus?: boolean;
+  textOverview?: boolean;
   progress?: {
     setLabel(label: string): void;
     tick(): void;
@@ -150,147 +161,312 @@ export async function collectStatusScanOverview(params: {
     summarizingChannels?: string;
   };
 }): Promise<StatusScanOverviewResult> {
-  if (params.labels?.loadingConfig) {
-    params.progress?.setLabel(params.labels.loadingConfig);
-  }
-  const {
-    coldStart,
-    sourceConfig,
-    resolvedConfig: cfg,
-    secretDiagnostics,
-  } = await loadStatusScanCommandConfig({
-    commandName: params.commandName,
-    allowMissingConfigFastPath: params.allowMissingConfigFastPath,
-    readBestEffortConfig: async () => (await loadConfigModule()).readBestEffortConfig(),
-    resolveConfig: async (loadedConfig) =>
-      await (
-        await loadCommandConfigResolutionModule()
-      ).resolveCommandConfigWithSecrets({
-        config: loadedConfig,
-        commandName: params.commandName,
-        targetIds: (await loadCommandSecretTargetsModule()).getStatusCommandSecretTargetIds(
-          loadedConfig,
-        ),
-        mode: "read_only_status",
-        ...(params.runtime ? { runtime: params.runtime } : {}),
+  const env = params.env ?? process.env;
+  const setProgressLabel = (key: keyof NonNullable<typeof params.labels>) => {
+    const label = params.labels?.[key];
+    if (label) {
+      params.progress?.setLabel(label);
+    }
+  };
+  setProgressLabel("loadingConfig");
+  const { snapshot } = await measureCliCommandStartup(
+    "status.config",
+    async () =>
+      (await import("../cli/command-config-snapshot.js")).readCommandConfigSnapshot({
+        observe: false,
+        skipPluginValidation: true,
       }),
-  });
+    { env },
+  );
+  const testRuntime =
+    env.VITEST === "true" || env.VITEST_POOL_ID !== undefined || env.NODE_ENV === "test";
+  const coldStart = !snapshot.exists && !(params.allowMissingConfigFastPath && testRuntime);
+  const skipMissingConfig = coldStart && params.allowMissingConfigFastPath === true;
+  const sourceConfig = skipMissingConfig ? {} : snapshot.sourceConfig;
+  const loadedConfig = skipMissingConfig ? {} : snapshot.runtimeConfig;
+  const configDiagnostics =
+    skipMissingConfig || snapshot.valid ? null : { path: snapshot.path, issues: snapshot.issues };
+  // Secret resolution precedes probing, and each request uses the scan's existing budget.
+  const { resolvedConfig: cfg, diagnostics } = skipMissingConfig
+    ? { resolvedConfig: loadedConfig, diagnostics: [] }
+    : await measureCliCommandStartup(
+        "status.secrets",
+        () =>
+          import("../cli/command-config-resolution.js").then(
+            async ({ resolveCommandConfigWithSecrets }) =>
+              resolveCommandConfigWithSecrets({
+                config: loadedConfig,
+                commandName: params.commandName,
+                targetIds: (
+                  await import("../cli/command-secret-targets.js")
+                ).getStatusCommandSecretTargetIds(loadedConfig, env),
+                mode: "read_only_status",
+                gatewaySecretResolveTimeoutMs: resolveStatusGatewayProbeTimeoutMs(params.opts),
+                ...(params.runtime ? { runtime: params.runtime } : {}),
+              }),
+          ),
+        { env },
+      );
+  const tokenConflict = resolveGatewayAuthTokenSourceConflict({ cfg: sourceConfig, env });
+  const secretDiagnostics = tokenConflict
+    ? [...diagnostics, tokenConflict.diagnostic]
+    : diagnostics;
+  applyLoggingConfig(cfg.logging);
   params.progress?.tick();
   const hasConfiguredChannels = params.resolveHasConfiguredChannels
-    ? params.resolveHasConfiguredChannels(cfg, sourceConfig)
-    : hasConfiguredChannelsForReadOnlyScope({ config: cfg, activationSourceConfig: sourceConfig });
+    ? await params.resolveHasConfiguredChannels(cfg, sourceConfig)
+    : await (async () => {
+        const { hasConfiguredChannelsForReadOnlyScopeAsync } =
+          await import("../plugins/channel-plugin-ids.js");
+        return await hasConfiguredChannelsForReadOnlyScopeAsync({
+          config: cfg,
+          activationSourceConfig: sourceConfig,
+        });
+      })();
   const osSummary = resolveOsSummary();
+  let sessionStores: PreparedStatusSessionStores | undefined;
   const bootstrap = await createStatusScanCoreBootstrap<
-    Awaited<ReturnType<typeof getAgentLocalStatusesFn>>
+    AgentLocalStatusesResult | PreparedStatusLocalSnapshot
   >({
     coldStart,
     cfg,
+    configPath: snapshot.path,
+    env,
     hasConfiguredChannels,
     opts: params.opts,
-    getTailnetHostname: async (runner) =>
-      await loadStatusScanDepsRuntimeModule().then(({ getTailnetHostname }) =>
-        getTailnetHostname(runner),
-      ),
-    getUpdateCheckResult: async (updateParams) =>
-      await loadStatusUpdateModule().then(({ getUpdateCheckResult }) =>
-        getUpdateCheckResult(updateParams),
-      ),
+    fetchGitUpdate: params.fetchGitUpdate,
+    includeRegistryUpdate: params.includeRegistryUpdate,
+    includeLocalStatusRpcFallback: params.includeLocalStatusRpcFallback,
+    gatewaySnapshot: params.gatewaySnapshot,
+    onGatewayProgress: params.progress
+      ? (phase) => {
+          const message = `Gateway still starting (phase ${phase})`;
+          params.progress?.setLabel(message);
+          if (!process.stderr.isTTY) {
+            (params.runtime ?? defaultRuntime).log(message);
+          }
+        }
+      : undefined,
     getAgentLocalStatuses: async (bootstrapCfg) =>
-      await loadStatusAgentLocalModule().then(({ getAgentLocalStatuses }) =>
-        getAgentLocalStatuses(bootstrapCfg),
+      await measureCliCommandStartup(
+        "status.local-agents",
+        () =>
+          import("./status.agent-local.js").then(async ({ collectStatusLocalSnapshot }) => {
+            const local = await collectStatusLocalSnapshot(bootstrapCfg);
+            sessionStores = local.sessionStores;
+            return local;
+          }),
+        { config: cfg, env },
       ),
   });
 
-  if (params.labels?.checkingTailscale) {
-    params.progress?.setLabel(params.labels.checkingTailscale);
-  }
+  setProgressLabel("checkingTailscale");
   const tailscaleDns = await bootstrap.tailscaleDnsPromise;
   params.progress?.tick();
 
-  if (params.labels?.checkingForUpdates) {
-    params.progress?.setLabel(params.labels.checkingForUpdates);
-  }
+  setProgressLabel("checkingForUpdates");
   const update = await bootstrap.updatePromise;
   params.progress?.tick();
 
-  if (params.labels?.resolvingAgents) {
-    params.progress?.setLabel(params.labels.resolvingAgents);
-  }
-  const agentStatus = await bootstrap.agentStatusPromise;
+  setProgressLabel("resolvingAgents");
+  const localSnapshot = await bootstrap.agentStatusPromise;
   params.progress?.tick();
 
-  if (params.labels?.probingGateway) {
-    params.progress?.setLabel(params.labels.probingGateway);
-  }
+  setProgressLabel("probingGateway");
   const gatewaySnapshot = await bootstrap.gatewayProbePromise;
   params.progress?.tick();
+  const signal = getAsyncWorkSignal();
+  let runtimeDegradation: StatusScanOverviewResult["runtimeDegradation"] = null;
+  if (gatewaySnapshot.gatewayReachable) {
+    const status =
+      gatewaySnapshot.gatewayProbe?.status ??
+      (resolveStatusGatewayProbeTimeoutMs(params.opts) > 0
+        ? await measureCliCommandStartup(
+            "status.gateway-degradation",
+            () =>
+              import("../gateway/call.js").then(({ callGateway }) =>
+                callGateway<StatusSummary>({
+                  config: cfg,
+                  configPath: snapshot.path,
+                  method: "status",
+                  params: { includeChannelSummary: false, includeCliProjection: true },
+                  timeoutMs: Math.min(5000, resolveStatusGatewayProbeTimeoutMs(params.opts)),
+                  signal,
+                  ...gatewaySnapshot.gatewayCallOverrides,
+                }).catch(() => {
+                  // A Ctrl+C cancels the pending read; keep the canonical abort
+                  // outcome instead of reporting the scan as degraded.
+                  signal?.throwIfAborted();
+                  return null;
+                }),
+              ),
+            { config: cfg, env },
+          )
+        : null);
+    runtimeDegradation = status
+      ? {
+          degradedSecretOwners: status.degradedSecretOwners ?? [],
+          degradedPlugins: status.degradedPlugins ?? [],
+          failedPlugins: status.failedPlugins ?? [],
+          startupMigrationWarning: status.startupMigrationWarning,
+          ...(status.sessionMaintenanceWarnings
+            ? { sessionMaintenanceWarnings: status.sessionMaintenanceWarnings }
+            : {}),
+          modelReasoningWarning: status.modelReasoningWarning,
+          installationReplacementWarning: status.installationReplacementWarning,
+          utilityModelWarnings: status.utilityModelWarnings,
+          ...(params.opts.deep && status.childRuntime ? { childRuntime: status.childRuntime } : {}),
+          secretEgressProxy: status.secretEgressProxy,
+          pluginReload: status.pluginReload,
+          resources: status.resources,
+          sqliteWal: status.sqliteWal,
+          ...(status.databaseStores ? { databaseStores: status.databaseStores } : {}),
+          // The Gateway owns route readiness; CLI channel runtimes stay unloaded.
+          ...(status.heartbeat ? { heartbeat: status.heartbeat } : {}),
+        }
+      : null;
+  }
 
   const tailscaleHttpsUrl = await bootstrap.resolveTailscaleHttpsUrl();
-  const includeChannelsData = params.includeChannelsData !== false;
-  const { channelsStatus, channelIssues, channels } = includeChannelsData
-    ? await (async () => {
-        if (params.labels?.queryingChannelStatus) {
-          params.progress?.setLabel(params.labels.queryingChannelStatus);
+  const advertisedControlUiLinks =
+    params.textOverview && cfg.gateway?.controlUi?.enabled !== false
+      ? await import("../gateway/control-ui-links.js").then(
+          async ({ resolveAdvertisedControlUiLinks }) =>
+            resolveAdvertisedControlUiLinks({
+              port: (await import("../config/config.js")).resolveGatewayPort(cfg),
+              bind: cfg.gateway?.bind,
+              customBindHost: cfg.gateway?.customBindHost,
+              basePath: cfg.gateway?.controlUi?.basePath,
+              tlsEnabled: cfg.gateway?.tls?.enabled === true,
+            }),
+        )
+      : undefined;
+  // Some JSON/fast scans only need gateway/config fields; keep channel output structurally empty.
+  let channelsStatus: Record<string, unknown> | null = null;
+  let channelIssues: StatusScanOverviewResult["channelIssues"] = [];
+  let channels: StatusScanOverviewResult["channels"] = { rows: [], details: [] };
+  if (params.includeChannelsData !== false) {
+    setProgressLabel("queryingChannelStatus");
+    if (params.includeLiveChannelStatus !== false) {
+      const configPath = snapshot.path;
+      const gatewayReachable = gatewaySnapshot.gatewayReachable;
+      const opts = params.opts;
+      const gatewayCallOverrides = gatewaySnapshot.gatewayCallOverrides;
+      const useGatewayCallOverrides = params.useGatewayCallOverridesForChannelsStatus;
+      // Avoid a second gateway call after probe failure; channel tables can still summarize local config.
+      if (gatewayReachable) {
+        const { callGateway } = await import("../gateway/call.js");
+        const timeoutMs = resolveStatusGatewayProbeTimeoutMs(opts);
+        if (timeoutMs !== 0) {
+          channelsStatus = await callGateway({
+            config: cfg,
+            configPath,
+            method: "channels.status",
+            params: {
+              probe: false,
+              timeoutMs: Math.min(8000, timeoutMs),
+            },
+            timeoutMs,
+            signal,
+            ...(useGatewayCallOverrides === true ? (gatewayCallOverrides ?? {}) : {}),
+          }).catch(() => {
+            // A Ctrl+C cancels the pending channel read; keep the canonical abort
+            // outcome instead of printing a degraded report late.
+            signal?.throwIfAborted();
+            return null;
+          });
         }
-        const channelsStatus = await resolveStatusChannelsStatus({
-          cfg,
-          gatewayReachable: gatewaySnapshot.gatewayReachable,
-          opts: params.opts,
-          gatewayCallOverrides: gatewaySnapshot.gatewayCallOverrides,
-          useGatewayCallOverrides: params.useGatewayCallOverridesForChannelsStatus,
-        });
-        params.progress?.tick();
-        const { collectChannelStatusIssues, buildChannelsTable } =
-          await loadStatusScanRuntimeModule().then(({ statusScanRuntime }) => statusScanRuntime);
-        const channelIssues = channelsStatus ? collectChannelStatusIssues(channelsStatus) : [];
-        if (params.labels?.summarizingChannels) {
-          params.progress?.setLabel(params.labels.summarizingChannels);
-        }
-        const channels = await buildChannelsTable(cfg, {
-          showSecrets: params.showSecrets,
-          sourceConfig,
-        });
-        params.progress?.tick();
-        return { channelsStatus, channelIssues, channels };
-      })()
-    : {
-        channelsStatus: null,
-        channelIssues: [],
-        channels: { rows: [], details: [] },
-      };
+      }
+    }
+    params.progress?.tick();
+    // Runtime channel helpers stay lazy because JSON fast paths can skip channel data entirely.
+    const { collectChannelStatusIssues, buildChannelsTable } =
+      await import("./status.scan.runtime.js");
+    channelIssues = channelsStatus ? collectChannelStatusIssues(channelsStatus) : [];
+    setProgressLabel("summarizingChannels");
+    channels = await buildChannelsTable(cfg, {
+      showSecrets: params.showSecrets,
+      sourceConfig,
+      includeSetupFallbackPlugins: params.includeChannelSetupRuntimeFallback !== false,
+      liveChannelStatus: channelsStatus,
+    });
+    params.progress?.tick();
+  }
 
   return {
-    coldStart,
-    hasConfiguredChannels,
+    recoveryCopies: await (
+      await import("./recovery-disk-usage.js")
+    ).collectRecoveryDiskUsage({
+      cfg,
+      env,
+    }),
+    env,
     skipColdStartNetworkChecks: bootstrap.skipColdStartNetworkChecks,
     cfg,
     sourceConfig,
+    configDiagnostics,
     secretDiagnostics,
     osSummary,
     tailscaleMode: bootstrap.tailscaleMode,
     tailscaleDns,
     tailscaleHttpsUrl,
+    ...(advertisedControlUiLinks ? { advertisedControlUiLinks } : {}),
+    differentGatewayFolders: params.textOverview
+      ? await resolveDifferentGatewayFolders(env, gatewaySnapshot, params.opts)
+      : undefined,
     update,
     gatewaySnapshot,
+    runtimeDegradation,
     channelsStatus,
     channelIssues,
     channels,
-    agentStatus,
+    agentStatus: localSnapshot,
+    ...(sessionStores ? { sessionStores } : {}),
   };
 }
 
-export async function resolveStatusSummaryFromOverview(params: {
-  overview: Pick<StatusScanOverviewResult, "skipColdStartNetworkChecks" | "cfg" | "sourceConfig">;
-  includeChannelSummary?: boolean;
+/** Prepares a local summary while preserving the cold-start fast path. */
+export async function prepareStatusSummaryFromOverview(params: {
+  overview: Pick<
+    StatusScanOverviewResult,
+    "skipColdStartNetworkChecks" | "cfg" | "sourceConfig" | "runtimeDegradation" | "sessionStores"
+  >;
 }) {
   if (params.overview.skipColdStartNetworkChecks) {
-    return buildColdStartStatusSummary();
+    const summary: StatusSummary = buildColdStartStatusSummary();
+    return {
+      publish: () => ({ summary, sessionStores: undefined }),
+    };
   }
-  return await loadStatusSummaryModule().then(({ getStatusSummary }) =>
-    getStatusSummary({
-      config: params.overview.cfg,
-      sourceConfig: params.overview.sourceConfig,
-      includeChannelSummary: params.includeChannelSummary,
-    }),
+  const prepared = await measureCliCommandStartup(
+    "status.summary",
+    () =>
+      import("../status/summary.js").then(({ prepareStatusSummary }) =>
+        prepareStatusSummary({
+          config: params.overview.cfg,
+          sourceConfig: params.overview.sourceConfig,
+          // CLI scans own channel output separately; skip duplicate plugin discovery in the summary.
+          includeChannelSummary: false,
+          ...(params.overview.cfg.session?.maintenance?.mode === "warn" &&
+          !params.overview.runtimeDegradation?.sessionMaintenanceWarnings
+            ? { includeSessionMaintenanceWarnings: true }
+            : {}),
+          ...(params.overview.sessionStores
+            ? { sessionStores: params.overview.sessionStores }
+            : {}),
+        }),
+      ),
+    { config: params.overview.cfg },
   );
+  return {
+    publish() {
+      const result = prepared.publish();
+      return {
+        ...result,
+        summary: params.overview.runtimeDegradation
+          ? { ...result.summary, ...params.overview.runtimeDegradation }
+          : result.summary,
+      };
+    },
+  };
 }

@@ -1,38 +1,73 @@
 {
   "id": "minimax",
+  "categories": ["models"],
+  "capabilityCatalogEntry": "./capability-catalog.ts",
   "activation": {
     "onStartup": false
   },
   "enabledByDefault": true,
   "legacyPluginIds": ["minimax-portal-auth"],
   "providers": ["minimax", "minimax-portal"],
+  "providerNames": {
+    "minimax": "MiniMax",
+    "minimax-portal": "MiniMax Coding Plan"
+  },
+  "modelCatalog": {
+    "discovery": {
+      "minimax": "runtime",
+      "minimax-portal": "runtime"
+    }
+  },
+  "providerEndpoints": [
+    {
+      "endpointClass": "minimax-native",
+      "hosts": ["api.minimax.io", "api.minimaxi.com"]
+    }
+  ],
+  "providerCatalogEntry": "./provider-discovery.ts",
   "autoEnableWhenConfiguredProviders": ["minimax", "minimax-portal"],
   "nonSecretAuthMarkers": ["minimax-oauth"],
-  "providerAuthEnvVars": {
-    "minimax": ["MINIMAX_CODE_PLAN_KEY", "MINIMAX_CODING_API_KEY", "MINIMAX_API_KEY"],
-    "minimax-portal": ["MINIMAX_OAUTH_TOKEN", "MINIMAX_API_KEY"]
+  "setup": {
+    "providers": [
+      {
+        "id": "minimax",
+        "envVars": ["MINIMAX_CODE_PLAN_KEY", "MINIMAX_CODING_API_KEY", "MINIMAX_API_KEY"]
+      },
+      {
+        "id": "minimax-portal",
+        "envVars": ["MINIMAX_OAUTH_TOKEN", "MINIMAX_API_KEY"]
+      }
+    ]
+  },
+  "providerAuthAliases": {
+    "minimax-cn": "minimax",
+    "minimax-portal-cn": "minimax-portal"
   },
   "providerAuthChoices": [
     {
       "provider": "minimax-portal",
       "method": "oauth",
       "choiceId": "minimax-global-oauth",
+      "appGuidedAuth": "device-code",
+      "credentialOnly": true,
+      "channelLogin": {},
       "choiceLabel": "MiniMax OAuth (Global)",
       "choiceHint": "Global endpoint - api.minimax.io",
       "groupId": "minimax",
       "groupLabel": "MiniMax",
-      "groupHint": "M2.7 (recommended)"
+      "groupHint": "M3 (recommended)"
     },
     {
       "provider": "minimax",
       "method": "api-global",
       "choiceId": "minimax-global-api",
+      "appGuidedSecret": true,
       "deprecatedChoiceIds": ["minimax", "minimax-api", "minimax-cloud", "minimax-api-lightning"],
       "choiceLabel": "MiniMax API key (Global)",
       "choiceHint": "Global endpoint - api.minimax.io",
       "groupId": "minimax",
       "groupLabel": "MiniMax",
-      "groupHint": "M2.7 (recommended)",
+      "groupHint": "M3 (recommended)",
       "optionKey": "minimaxApiKey",
       "cliFlag": "--minimax-api-key",
       "cliOption": "--minimax-api-key <key>",
@@ -42,22 +77,26 @@
       "provider": "minimax-portal",
       "method": "oauth-cn",
       "choiceId": "minimax-cn-oauth",
+      "appGuidedAuth": "device-code",
+      "credentialOnly": true,
+      "channelLogin": {},
       "choiceLabel": "MiniMax OAuth (CN)",
       "choiceHint": "CN endpoint - api.minimaxi.com",
       "groupId": "minimax",
       "groupLabel": "MiniMax",
-      "groupHint": "M2.7 (recommended)"
+      "groupHint": "M3 (recommended)"
     },
     {
       "provider": "minimax",
       "method": "api-cn",
       "choiceId": "minimax-cn-api",
+      "appGuidedSecret": true,
       "deprecatedChoiceIds": ["minimax-api-key-cn"],
       "choiceLabel": "MiniMax API key (CN)",
       "choiceHint": "CN endpoint - api.minimaxi.com",
       "groupId": "minimax",
       "groupLabel": "MiniMax",
-      "groupHint": "M2.7 (recommended)",
+      "groupHint": "M3 (recommended)",
       "optionKey": "minimaxApiKey",
       "cliFlag": "--minimax-api-key",
       "cliOption": "--minimax-api-key <key>",
@@ -70,16 +109,28 @@
     "imageGenerationProviders": ["minimax", "minimax-portal"],
     "musicGenerationProviders": ["minimax", "minimax-portal"],
     "videoGenerationProviders": ["minimax", "minimax-portal"],
-    "webSearchProviders": ["minimax"]
+    "webSearchProviders": ["minimax"],
+    "usageProviders": ["minimax"]
   },
-  "configContracts": {
-    "compatibilityRuntimePaths": ["tools.web.search.apiKey"]
+  "videoGenerationProviderMetadata": {
+    "minimax": {
+      "referenceAudioInputs": true
+    },
+    "minimax-portal": {
+      "referenceAudioInputs": true
+    }
   },
   "mediaUnderstandingProviderMetadata": {
     "minimax": {
       "capabilities": ["image"],
       "defaultModels": {
         "image": "MiniMax-VL-01"
+      },
+      "documentModels": {
+        "pdf": {
+          "textExtraction": "MiniMax-M3",
+          "image": false
+        }
       },
       "autoPriority": {
         "image": 40
@@ -90,6 +141,12 @@
       "defaultModels": {
         "image": "MiniMax-VL-01"
       },
+      "documentModels": {
+        "pdf": {
+          "textExtraction": "MiniMax-M3",
+          "image": false
+        }
+      },
       "autoPriority": {
         "image": 50
       }
@@ -97,8 +154,8 @@
   },
   "uiHints": {
     "webSearch.apiKey": {
-      "label": "MiniMax Coding Plan key",
-      "help": "MiniMax Coding Plan key (fallback: MINIMAX_CODE_PLAN_KEY, MINIMAX_CODING_API_KEY, or MINIMAX_API_KEY if it already points at a coding-plan token).",
+      "label": "MiniMax Token Plan key",
+      "help": "MiniMax Token Plan key or OAuth token (fallback: MINIMAX_CODE_PLAN_KEY, MINIMAX_CODING_API_KEY, MINIMAX_OAUTH_TOKEN, or MINIMAX_API_KEY if it already points at a token-plan credential).",
       "sensitive": true,
       "placeholder": "sk-cp-..."
     },
@@ -107,6 +164,14 @@
       "help": "Search endpoint region override. Leave unset to reuse your configured MiniMax host or MINIMAX_API_HOST."
     }
   },
+  "configGroups": [
+    {
+      "id": "web-search",
+      "title": "Web search",
+      "order": 10,
+      "properties": ["webSearch"]
+    }
+  ],
   "configSchema": {
     "type": "object",
     "additionalProperties": false,

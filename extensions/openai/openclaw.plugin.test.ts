@@ -1,110 +1,182 @@
-import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
-import { buildOpenAICodexProviderPlugin } from "./openai-codex-provider.js";
+import { expect, it } from "vitest";
+import {
+  OPENAI_GPT_55_MODEL_ID,
+  OPENAI_GPT_55_PRO_MODEL_ID,
+  OPENAI_GPT_56_VARIANT_MODEL_IDS,
+} from "./model-route-contract.js";
 import { buildOpenAIProvider } from "./openai-provider.js";
+import manifest from "./openclaw.plugin.json" with { type: "json" };
+import { createOpenAIProvider } from "./provider-contract-api.js";
+import discoveryProvider from "./provider-discovery.js";
+import { buildOpenAISetupProvider } from "./setup-api.js";
 
-const manifest = JSON.parse(
-  readFileSync(new URL("./openclaw.plugin.json", import.meta.url), "utf8"),
-) as {
-  providerAuthChoices?: Array<{
-    provider?: string;
-    method?: string;
-    choiceLabel?: string;
-    choiceHint?: string;
-    choiceId?: string;
-    deprecatedChoiceIds?: string[];
-    groupHint?: string;
-  }>;
-};
+const WIZARD_METADATA_KEYS = [
+  "choiceId",
+  "choiceLabel",
+  "choiceHint",
+  "assistantPriority",
+  "assistantVisibility",
+  "onboardingFeatured",
+  "groupId",
+  "groupLabel",
+  "groupHint",
+] as const;
 
-function manifestComparableWizardFields(choice: {
-  choiceId?: string;
-  choiceLabel?: string;
-  choiceHint?: string;
-  groupId?: string;
-  groupLabel?: string;
-  groupHint?: string;
-}) {
+type Wizard = NonNullable<ReturnType<typeof createOpenAIProvider>["auth"][number]["wizard"]>;
+function comparableWizardFields(choice: Wizard) {
   return Object.fromEntries(
-    Object.entries({
-      choiceId: choice.choiceId,
-      choiceLabel: choice.choiceLabel,
-      choiceHint: choice.choiceHint,
-      groupId: choice.groupId,
-      groupLabel: choice.groupLabel,
-      groupHint: choice.groupHint,
-    }).filter(([, value]) => value !== undefined),
+    WIZARD_METADATA_KEYS.flatMap((key) => (choice[key] === undefined ? [] : [[key, choice[key]]])),
   );
 }
 
-function providerWizardByKey() {
-  const providers = [buildOpenAIProvider(), buildOpenAICodexProviderPlugin()];
-  const wizards = new Map<string, Record<string, unknown>>();
-
-  for (const provider of providers) {
-    for (const authMethod of provider.auth ?? []) {
-      if (authMethod.wizard) {
-        wizards.set(`${provider.id}:${authMethod.id}`, authMethod.wizard);
-      }
-    }
-  }
-
-  return wizards;
+function pick<T, K extends keyof T>(value: T, ...keys: K[]) {
+  return Object.fromEntries(keys.map((key) => [key, value[key]]));
 }
 
-describe("OpenAI plugin manifest", () => {
-  it("keeps removed Codex CLI import auth choice as a deprecated browser-login alias", () => {
-    const codexBrowserLogin = manifest.providerAuthChoices?.find(
-      (choice) => choice.choiceId === "openai-codex",
-    );
+function comparableProviderMetadata(provider: ReturnType<typeof createOpenAIProvider>) {
+  return {
+    ...pick(provider, "id", "label", "hookAliases", "docsPath", "envVars"),
+    auth: provider.auth.map((method) => ({
+      ...pick(method, "id", "kind", "label", "hint", "credentialImport"),
+      wizard: comparableWizardFields(method.wizard ?? {}),
+    })),
+  };
+}
 
-    expect(codexBrowserLogin?.deprecatedChoiceIds).toContain("openai-codex-import");
-  });
+const choices = manifest.providerAuthChoices ?? [];
+const choice = (id: string) => choices.find((entry) => entry.choiceId === id);
+const catalog = manifest.modelCatalog;
+const models = catalog?.providers?.openai?.models ?? [];
+const model = (id: string) => models.find((entry) => entry.id === id);
+const endpoint = (host: string) =>
+  manifest.providerEndpoints?.find((entry) => entry.hosts?.includes(host));
+const sparkSuppression = (provider: string) =>
+  catalog?.suppressions?.find(
+    (entry) => entry.provider === provider && entry.model === "gpt-5.3-codex-spark",
+  );
 
-  it("labels OpenAI API key and Codex auth choices without stale mixed OAuth wording", () => {
-    const choices = manifest.providerAuthChoices ?? [];
-    const codexBrowserLogin = choices.find((choice) => choice.choiceId === "openai-codex");
-    const codexDeviceCode = choices.find(
-      (choice) => choice.choiceId === "openai-codex-device-code",
-    );
-    const apiKey = choices.find(
-      (choice) => choice.provider === "openai" && choice.method === "api-key",
-    );
+it("owns canonical OpenAI session route state for Doctor cleanup", () => {
+  expect(manifest.sessionRouteStateOwners).toEqual([
+    {
+      id: "openai",
+      label: "OpenAI",
+      providerIds: ["openai"],
+      authProfilePrefixes: ["openai:"],
+    },
+  ]);
+});
 
-    expect(codexBrowserLogin).toMatchObject({
-      choiceLabel: "OpenAI Codex Browser Login",
-      choiceHint: "Sign in with OpenAI in your browser",
-      groupId: "openai-codex",
-      groupLabel: "OpenAI Codex",
-      groupHint: "ChatGPT/Codex sign-in",
-    });
-    expect(codexDeviceCode).toMatchObject({
-      choiceLabel: "OpenAI Codex Device Pairing",
-      choiceHint: "Pair in browser with a device code",
-      groupId: "openai-codex",
-      groupLabel: "OpenAI Codex",
-      groupHint: "ChatGPT/Codex sign-in",
-    });
-    expect(apiKey).toMatchObject({
-      choiceLabel: "OpenAI API Key",
-      groupId: "openai",
-      groupLabel: "OpenAI",
-      groupHint: "Direct API key",
-    });
-    expect(choices.map((choice) => choice.choiceLabel)).not.toContain(
-      "OpenAI Codex (ChatGPT OAuth)",
-    );
-    expect(choices.map((choice) => choice.groupHint)).not.toContain("Codex OAuth + API key");
-    expect(choices.map((choice) => choice.groupHint)).not.toContain("API key or Codex sign-in");
-  });
+it("routes setup through the OpenAI setup runtime", () => {
+  expect("legacyPluginIds" in manifest).toBe(false);
+  expect(manifest.setup?.providers?.map((provider) => provider.id)).toEqual(["openai"]);
+  expect("providerAuthAliases" in manifest).toBe(false);
+});
 
-  it("keeps auth choice copy aligned with provider wizard metadata", () => {
-    const wizards = providerWizardByKey();
+it("classifies ChatGPT backend traffic with the supported OpenAI endpoint class", () => {
+  expect(endpoint("chatgpt.com")?.endpointClass).toBe("openai");
+});
 
-    for (const choice of manifest.providerAuthChoices ?? []) {
-      const key = `${choice.provider}:${choice.method}`;
-
-      expect(wizards.get(key), key).toMatchObject(manifestComparableWizardFields(choice));
-    }
+it("classifies regional API hosts as public OpenAI endpoints", () => {
+  expect(endpoint("api.openai.com")).toMatchObject({
+    endpointClass: "openai-public",
+    hostSuffixes: expect.arrayContaining([".api.openai.com"]),
   });
 });
+
+it("keeps OpenAI media-understanding manifest metadata aligned with runtime audio support", () => {
+  expect(manifest.mediaUnderstandingProviderMetadata?.openai).toMatchObject({
+    capabilities: ["image", "audio"],
+    defaultModels: { image: "gpt-6-astra", audio: "gpt-transcribe" },
+    autoPriority: { image: 20, audio: 20 },
+  });
+});
+
+const budget = { contextTokens: 272_000, maxTokens: 128_000 };
+it.each([
+  ...OPENAI_GPT_56_VARIANT_MODEL_IDS.map((id) => ({ id, expected: budget })),
+  ...[OPENAI_GPT_55_MODEL_ID, OPENAI_GPT_55_PRO_MODEL_ID].map((id) => ({
+    id,
+    expected: { ...budget, replacedBy: "gpt-5.6-sol" },
+  })),
+])("keeps runtime budget and replacement metadata for $id", ({ id, expected }) => {
+  expect(model(id), id).toMatchObject(expected);
+});
+
+it("labels and orders OpenAI authentication choices", () => {
+  expect(choice("openai")?.deprecatedChoiceIds).toEqual(["openai-device-code"]);
+  const group = {
+    groupId: "openai",
+    groupLabel: "OpenAI",
+    groupHint: "Codex login, Sign in with ChatGPT, or API key",
+  };
+  for (const [id, choiceLabel, choiceHint] of [
+    ["openai", "Codex login", "Sign in with your ChatGPT account using a one-time code"],
+    ["openai-api-key", "OpenAI API Key", "Use your OpenAI API key directly"],
+    [
+      "openai-token-sharing",
+      "Sign in with ChatGPT",
+      "Use your ChatGPT plan for eligible Responses API requests",
+    ],
+  ] as const) {
+    expect(choice(id)).toMatchObject({ choiceLabel, choiceHint, ...group });
+  }
+  expect(choice("openai")).not.toHaveProperty("assistantVisibility");
+  expect(choice("openai")?.onboardingFeatured).toBe(true);
+  expect(choices.find((entry) => entry.provider === "openai" && entry.method === "api-key")).toBe(
+    choice("openai-api-key"),
+  );
+  expect(
+    choices
+      .toSorted((a, b) => (a.assistantPriority ?? 0) - (b.assistantPriority ?? 0))
+      .map((entry) => entry.choiceId),
+  ).toEqual(["openai", "openai-token-sharing", "openai-api-key"]);
+});
+
+it("keeps Spark suppression conditional on direct OpenAI API rows", () => {
+  expect(sparkSuppression("openai")?.when).toEqual({
+    baseUrlHosts: ["api.openai.com"],
+  });
+});
+
+it("keeps the Azure transport alias and Spark suppression owned by the manifest", () => {
+  expect(catalog?.aliases?.["azure-openai-responses"]).toEqual({
+    provider: "openai",
+    api: "azure-openai-responses",
+  });
+  const azureSparkSuppression = sparkSuppression("azure-openai-responses");
+  expect(azureSparkSuppression).toMatchObject({
+    provider: "azure-openai-responses",
+    model: "gpt-5.3-codex-spark",
+  });
+  expect(azureSparkSuppression).not.toHaveProperty("when");
+});
+
+it("keeps manifest auth choices aligned with the lightweight provider descriptor", () => {
+  const provider = discoveryProvider;
+  for (const entry of choices) {
+    const key = `${entry.provider}:${entry.method}`;
+    const method = provider.auth.find((candidate) => candidate.id === entry.method);
+
+    expect(comparableWizardFields(method?.wizard ?? {}), key).toEqual(
+      comparableWizardFields(entry),
+    );
+  }
+});
+
+it.each([
+  ["catalog discovery", () => discoveryProvider],
+  ["setup", buildOpenAISetupProvider],
+  ["full runtime", buildOpenAIProvider],
+])("keeps %s provider metadata on the lightweight descriptor", (_surface, buildProvider) => {
+  expect(comparableProviderMetadata(buildProvider())).toEqual(
+    comparableProviderMetadata(createOpenAIProvider()),
+  );
+});
+
+it.each(["gpt-daybreak-blue-latest", "gpt-daybreak-red-latest"])(
+  "deprecates %s without inventing an account-specific replacement",
+  (id) => {
+    expect(model(id)).toMatchObject({ status: "deprecated" });
+    expect(model(id)).not.toHaveProperty("replacedBy");
+  },
+);

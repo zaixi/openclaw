@@ -1,11 +1,12 @@
 {
   "name": "@openclaw/skill-workshop",
-  "version": "2026.4.25",
+  "version": "2026.12.10",
   "private": true,
-  "description": "OpenClaw skill workshop plugin",
+  "description": "OpenClaw Skill Workshop plugin",
   "type": "module",
   "dependencies": {
-    "typebox": "1.1.33"
+    "@openclaw/gateway-protocol": "workspace:*",
+    "typebox": "1.4.5"
   },
   "devDependencies": {
     "@openclaw/plugin-sdk": "workspace:*"

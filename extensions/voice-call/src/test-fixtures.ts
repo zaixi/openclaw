@@ -1,4 +1,6 @@
+// Voice Call plugin module implements test fixtures behavior.
 import type { VoiceCallConfig } from "./config.js";
+import { CallVoicemailConfigSchema } from "./errand-config.js";
 import { DEFAULT_VOICE_CALL_REALTIME_INSTRUCTIONS } from "./realtime-defaults.js";
 
 export function createVoiceCallBaseConfig(params?: {
@@ -11,15 +13,21 @@ export function createVoiceCallBaseConfig(params?: {
     fromNumber: "+15550001234",
     inboundPolicy: "disabled",
     allowFrom: [],
+    numbers: {},
     outbound: { defaultMode: "notify", notifyHangupDelaySec: 3 },
+    reports: { enabled: false, includeTranscript: true },
+    live: { transcript: false, minIntervalMs: 5000 },
+    callbacks: { enabled: false, windowMinutes: 60 },
+    voicemail: CallVoicemailConfigSchema.parse({}),
     maxDurationSeconds: 300,
     staleCallReaperSeconds: 600,
     silenceTimeoutMs: 800,
     transcriptTimeoutMs: 180000,
     ringTimeoutMs: 30000,
     maxConcurrentCalls: 1,
+    sessionScope: "per-phone",
     serve: { port: 3334, bind: "127.0.0.1", path: "/voice/webhook" },
-    tailscale: { mode: "off", path: "/voice/webhook" },
+    tailscale: { mode: "off", port: 443, path: "/voice/webhook" },
     tunnel: {
       provider: params?.tunnelProvider ?? "none",
       allowNgrokFreeTierLoopbackBypass: false,
@@ -49,7 +57,22 @@ export function createVoiceCallBaseConfig(params?: {
       streamPath: "/voice/stream/realtime",
       instructions: DEFAULT_VOICE_CALL_REALTIME_INSTRUCTIONS,
       toolPolicy: "safe-read-only",
+      consultPolicy: "auto",
       tools: [],
+      fastContext: {
+        enabled: false,
+        timeoutMs: 800,
+        maxResults: 3,
+        sources: ["memory", "sessions"],
+        fallbackToConsult: false,
+      },
+      agentContext: {
+        enabled: false,
+        maxChars: 6000,
+        includeIdentity: true,
+        includeWorkspaceFiles: true,
+        files: ["SOUL.md", "IDENTITY.md", "USER.md"],
+      },
       providers: {},
     },
     skipSignatureVerification: false,
@@ -61,4 +84,31 @@ export function createVoiceCallBaseConfig(params?: {
     },
     responseTimeoutMs: 30000,
   };
+}
+
+export function createExternalProviderConfig(params: {
+  provider: "twilio" | "telnyx" | "plivo";
+  publicUrl?: string;
+}): VoiceCallConfig {
+  const config = createVoiceCallBaseConfig({
+    provider: params.provider,
+    tunnelProvider: "none",
+  });
+  config.twilio = {
+    accountSid: "AC123",
+    authToken: "secret",
+  };
+  config.telnyx = {
+    apiKey: "key",
+    connectionId: "conn",
+    publicKey: "pub",
+  };
+  config.plivo = {
+    authId: "MA123",
+    authToken: "secret",
+  };
+  if (params.publicUrl) {
+    config.publicUrl = params.publicUrl;
+  }
+  return config;
 }

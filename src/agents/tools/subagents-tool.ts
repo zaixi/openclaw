@@ -1,184 +1,257 @@
 import { Type } from "typebox";
 import { getRuntimeConfig } from "../../config/config.js";
-import { optionalStringEnum } from "../schema/typebox.js";
+import type { OpenClawConfig } from "../../config/types.openclaw.js";
+import { captureOpenClawStateWorkerContext } from "../../state/openclaw-state-worker-context.js";
+import { optionalPositiveIntegerSchema, optionalStringEnum } from "../schema/typebox.js";
+import { resolveSubagentChildAgentId } from "../subagents/registry/subagent-child-owner-match.js";
+import {
+  ensureSubagentControllerOwnsRun,
+  listControlledSubagentRunFacts,
+  resolveSubagentControllerIdentity,
+} from "../subagents/registry/subagent-control-scope.js";
 import {
   DEFAULT_RECENT_MINUTES,
-  killAllControlledSubagentRuns,
-  killControlledSubagentRun,
-  listControlledSubagentRuns,
+  killSubagentRunAdmin,
+  buildControlledSubagentRunsReadContext,
   MAX_RECENT_MINUTES,
-  MAX_STEER_MESSAGE_CHARS,
-  resolveControlledSubagentTarget,
-  resolveSubagentController,
-  steerControlledSubagentRun,
-} from "../subagent-control.js";
+} from "../subagents/registry/subagent-control.js";
+import type { ResolvedSubagentController } from "../subagents/registry/subagent-control.types.js";
+import { createSubagentControllerRead } from "../subagents/registry/subagent-controller-read.js";
 import {
   buildSubagentList,
-  createPendingDescendantCounter,
-  isActiveSubagentRun,
-} from "../subagent-list.js";
-import type { AnyAgentTool } from "./common.js";
-import { jsonResult, readNumberParam, readStringParam } from "./common.js";
-
-const SUBAGENT_ACTIONS = ["list", "kill", "steer"] as const;
-type SubagentAction = (typeof SUBAGENT_ACTIONS)[number];
+  readSubagentListSessionEntries,
+} from "../subagents/registry/subagent-list.js";
+import { subagentRuns } from "../subagents/registry/subagent-registry-memory.js";
+import { assertSubagentRegistryWriteSourceCurrent } from "../subagents/registry/subagent-registry-persistence.js";
+import type { SubagentRunReadRecord } from "../subagents/registry/subagent-registry-read.types.js";
+import {
+  getSubagentSessionListReadSnapshotIdentity,
+  prepareSubagentSessionListReadCache,
+} from "../subagents/registry/subagent-registry-state.js";
+import type { SubagentRunRecord } from "../subagents/registry/subagent-registry.types.js";
+import { isSameSubagentRunOwner } from "../subagents/registry/subagent-run-generation.js";
+import {
+  jsonResult,
+  readPositiveIntegerParam,
+  readToolStringParam,
+  ToolInputError,
+  type AnyAgentTool,
+} from "./common.js";
 
 const SubagentsToolSchema = Type.Object({
-  action: optionalStringEnum(SUBAGENT_ACTIONS),
-  target: Type.Optional(Type.String()),
-  message: Type.Optional(Type.String()),
-  recentMinutes: Type.Optional(Type.Number({ minimum: 1 })),
+  action: optionalStringEnum(["list", "cancel"] as const, {
+    description:
+      "Default list. There is no wait action: wait for collector children with agents_wait and their run ids in ids, or end the turn with sessions_yield.",
+  }),
+  recentMinutes: optionalPositiveIntegerSchema(),
+  runId: Type.Optional(Type.String()),
 });
+type SubagentsToolOptions = {
+  agentSessionKey?: string;
+  agentId?: string;
+  config?: OpenClawConfig;
+};
 
-export function createSubagentsTool(opts?: { agentSessionKey?: string }): AnyAgentTool {
-  return {
+export function createSubagentsTool(opts: SubagentsToolOptions = {}): AnyAgentTool {
+  const readScope = (
+    readController: ReturnType<typeof createSubagentControllerRead>["read"],
+    selectedRunId?: string,
+  ) => {
+    const cfg = opts.config ?? getRuntimeConfig();
+    const controller = readController();
+    if (!controller.controllerAgentId) {
+      throw new ToolInputError("Subagent controller agent required");
+    }
+    const readable = new Map<string, SubagentRunReadRecord>();
+    const controlled = new Set<string>();
+    const pending: Array<
+      Pick<ResolvedSubagentController, "controllerSessionKey" | "controllerAgentId">
+    > = [controller];
+    const visited = new Set<string>();
+    while (pending.length) {
+      const current = pending.shift()!;
+      const identity = current.controllerAgentId + "\0" + current.controllerSessionKey;
+      if (visited.has(identity)) {
+        continue;
+      }
+      visited.add(identity);
+      const entries = listControlledSubagentRunFacts(
+        current.controllerSessionKey,
+        current.controllerAgentId,
+        cfg,
+        selectedRunId,
+      );
+      for (const entry of entries) {
+        readable.set(entry.runId, entry);
+        if (
+          controller.controlScope !== "children" ||
+          ensureSubagentControllerOwnsRun({ cfg, controller: current, entry })
+        ) {
+          continue;
+        }
+        controlled.add(entry.runId);
+        pending.push(
+          resolveSubagentControllerIdentity({
+            cfg,
+            agentSessionKey: entry.childSessionKey,
+            agentId: entry.childAgentId,
+          }),
+        );
+      }
+    }
+    return { cfg, controller, readable: [...readable.values()], controlled };
+  };
+  const tool: AnyAgentTool = {
     label: "Subagents",
     name: "subagents",
-    description:
-      "List, kill, or steer spawned sub-agents for this requester session. Use this for sub-agent orchestration.",
     parameters: SubagentsToolSchema,
-    execute: async (_toolCallId, args) => {
+    repeatable: { actions: ["list"] },
+    description:
+      "List native subagents, or cancel a runId and its descendants. Never loop-poll list; check status only on demand, debug, or intervention. Follow each spawn's accepted completion mode.",
+    execute: async (_toolCallId, args, signal) => {
       const params = args as Record<string, unknown>;
-      const action = (readStringParam(params, "action") ?? "list") as SubagentAction;
-      const cfg = getRuntimeConfig();
-      const controller = resolveSubagentController({
-        cfg,
-        agentSessionKey: opts?.agentSessionKey,
-      });
-      const runs = listControlledSubagentRuns(controller.controllerSessionKey);
-      const recentMinutesRaw = readNumberParam(params, "recentMinutes");
-      const recentMinutes = recentMinutesRaw
-        ? Math.max(1, Math.min(MAX_RECENT_MINUTES, Math.floor(recentMinutesRaw)))
-        : DEFAULT_RECENT_MINUTES;
-      const pendingDescendantCount = createPendingDescendantCounter();
-      const isActive = (entry: (typeof runs)[number]) =>
-        isActiveSubagentRun(entry, pendingDescendantCount);
-
-      if (action === "list") {
-        const list = buildSubagentList({
-          cfg,
-          runs,
-          recentMinutes,
-        });
-        return jsonResult({
-          status: "ok",
-          action: "list",
-          requesterSessionKey: controller.controllerSessionKey,
-          callerSessionKey: controller.callerSessionKey,
-          callerIsSubagent: controller.callerIsSubagent,
-          total: list.total,
-          active: list.active.map(({ line: _line, ...view }) => view),
-          recent: list.recent.map(({ line: _line, ...view }) => view),
-          text: list.text,
-        });
-      }
-
-      if (action === "kill") {
-        const target = readStringParam(params, "target", { required: true });
-        if (target === "all" || target === "*") {
-          const result = await killAllControlledSubagentRuns({
-            cfg,
-            controller,
-            runs,
-          });
-          if (result.status === "forbidden") {
-            return jsonResult({
-              status: "forbidden",
-              action: "kill",
-              target: "all",
-              error: result.error,
-            });
+      const action = readToolStringParam(params, "action") ?? "list";
+      const requestedRunId =
+        action === "cancel" ? readToolStringParam(params, "runId", { required: true }) : undefined;
+      const source = action === "cancel" ? captureOpenClawStateWorkerContext() : undefined;
+      let selection:
+        | {
+            entry: SubagentRunRecord;
+            generation: SubagentRunRecord["generation"];
+            createdAt: number;
           }
+        | undefined;
+      const assertSelection = () => {
+        if (!source || !requestedRunId) {
+          return;
+        }
+        signal?.throwIfAborted();
+        assertSubagentRegistryWriteSourceCurrent(source);
+        // A missing live row may still be hydrating. Only the native owner can establish it.
+        const entry = subagentRuns.get(requestedRunId);
+        if (!selection && entry) {
+          selection = {
+            entry,
+            generation: entry.generation,
+            createdAt: entry.createdAt,
+          };
+        }
+        if (selection) {
+          if (
+            !entry ||
+            !isSameSubagentRunOwner(entry, selection.entry) ||
+            entry.generation !== selection.generation ||
+            entry.createdAt !== selection.createdAt
+          ) {
+            throw new Error("Subagent cancellation selection changed during preparation");
+          }
+        }
+      };
+      const controllerRead = createSubagentControllerRead({
+        config: () => opts.config ?? getRuntimeConfig(),
+        agentSessionKey: opts.agentSessionKey,
+        agentId: opts.agentId,
+        assertCurrent: assertSelection,
+      });
+      const readCurrentScope = () => readScope(controllerRead.read, requestedRunId);
+      const prepareRead = () => {
+        assertSelection();
+        if (!getSubagentSessionListReadSnapshotIdentity()) {
+          return prepareSubagentSessionListReadCache();
+        }
+        return controllerRead.prepare();
+      };
+      try {
+        for (let pending = prepareRead(); pending; pending = prepareRead()) {
+          await pending;
+        }
+        signal?.throwIfAborted();
+        if (action === "list") {
+          const cfg = opts.config ?? getRuntimeConfig();
+          const controller = controllerRead.read();
+          const readContext = await buildControlledSubagentRunsReadContext(
+            controller.controllerSessionKey,
+            controller.controllerAgentId,
+            cfg,
+            Math.min(
+              MAX_RECENT_MINUTES,
+              readPositiveIntegerParam(params, "recentMinutes") ?? DEFAULT_RECENT_MINUTES,
+            ),
+          );
+          const list = buildSubagentList({
+            context: readContext.list,
+            sessionEntries: await readSubagentListSessionEntries(cfg, readContext.list),
+          });
           return jsonResult({
             status: "ok",
-            action: "kill",
-            target: "all",
-            killed: result.killed,
-            labels: result.labels,
-            text:
-              result.killed > 0
-                ? `killed ${result.killed} subagent${result.killed === 1 ? "" : "s"}.`
-                : "no running subagents to kill.",
+            action,
+            requesterSessionKey: controller.controllerSessionKey,
+            callerSessionKey: controller.callerSessionKey,
+            callerIsSubagent: controller.callerIsSubagent,
+            total: list.total,
+            active: list.active.map(({ line: _line, ...view }) => view),
+            recent: list.recent.map(({ line: _line, ...view }) => view),
+            text: list.text,
           });
         }
-        const resolved = resolveControlledSubagentTarget(runs, target, {
-          recentMinutes,
-          isActive,
-        });
-        if (!resolved.entry) {
+        if (action === "cancel") {
+          const { cfg, controller, readable, controlled } = readCurrentScope();
+          const runId = requestedRunId;
+          if (!runId) {
+            throw new ToolInputError("Subagent runId required");
+          }
+          const target = readable.find((run) => run.runId === runId);
+          if (!target || !controlled.has(runId)) {
+            return jsonResult({
+              status: "forbidden",
+              error: "Run outside the controlled session tree.",
+            });
+          }
+          const result = await killSubagentRunAdmin(
+            {
+              cfg,
+              sessionKey: target.childSessionKey,
+              agentId: resolveSubagentChildAgentId(target),
+              expectedRunId: target.runId,
+              expectedTaskRunId: target.taskRunId ?? target.runId,
+              expectedGeneration: target.generation,
+              expectedOwnerKey: target.requesterSessionKey,
+            },
+            {
+              prepareRead,
+              assertCurrent: () => {
+                signal?.throwIfAborted();
+                const current = readCurrentScope();
+                if (
+                  current.controller.controllerSessionKey !== controller.controllerSessionKey ||
+                  current.controller.controllerAgentId !== controller.controllerAgentId ||
+                  !current.controlled.has(target.runId) ||
+                  !current.readable.some(
+                    (run) => run.runId === target.runId && run.generation === target.generation,
+                  )
+                ) {
+                  throw new Error("Subagent cancellation owner changed");
+                }
+              },
+            },
+          );
           return jsonResult({
-            status: "error",
-            action: "kill",
-            target,
-            error: resolved.error ?? "Unknown subagent target.",
+            ...result,
+            action,
+            runId,
+            ...(result.found && result.reason === "no_controller_record"
+              ? {
+                  warning:
+                    "The worker may still be running. Check its status and effects before retrying.",
+                }
+              : {}),
           });
         }
-        const result = await killControlledSubagentRun({
-          cfg,
-          controller,
-          entry: resolved.entry,
-        });
-        return jsonResult({
-          status: result.status,
-          action: "kill",
-          target,
-          runId: result.runId,
-          sessionKey: result.sessionKey,
-          label: result.label,
-          cascadeKilled: "cascadeKilled" in result ? result.cascadeKilled : undefined,
-          cascadeLabels: "cascadeLabels" in result ? result.cascadeLabels : undefined,
-          error: "error" in result ? result.error : undefined,
-          text: result.text,
-        });
+        throw new ToolInputError("Unsupported subagents action");
+      } finally {
+        controllerRead.release();
       }
-
-      if (action === "steer") {
-        const target = readStringParam(params, "target", { required: true });
-        const message = readStringParam(params, "message", { required: true });
-        if (message.length > MAX_STEER_MESSAGE_CHARS) {
-          return jsonResult({
-            status: "error",
-            action: "steer",
-            target,
-            error: `Message too long (${message.length} chars, max ${MAX_STEER_MESSAGE_CHARS}).`,
-          });
-        }
-        const resolved = resolveControlledSubagentTarget(runs, target, {
-          recentMinutes,
-          isActive,
-        });
-        if (!resolved.entry) {
-          return jsonResult({
-            status: "error",
-            action: "steer",
-            target,
-            error: resolved.error ?? "Unknown subagent target.",
-          });
-        }
-        const result = await steerControlledSubagentRun({
-          cfg,
-          controller,
-          entry: resolved.entry,
-          message,
-        });
-        return jsonResult({
-          status: result.status,
-          action: "steer",
-          target,
-          runId: result.runId,
-          sessionKey: result.sessionKey,
-          sessionId: result.sessionId,
-          mode: "mode" in result ? result.mode : undefined,
-          label: "label" in result ? result.label : undefined,
-          error: "error" in result ? result.error : undefined,
-          text: result.text,
-        });
-      }
-
-      return jsonResult({
-        status: "error",
-        error: "Unsupported action.",
-      });
     },
   };
+  return tool;
 }

@@ -1,54 +1,39 @@
 import path from "node:path";
-import { safeFileURLToPath } from "../infra/local-file-access.js";
-import { resolveUserPath } from "../utils.js";
-import { getMediaDir, resolveMediaBufferPath } from "./store.js";
+import { hasHttpUrlPrefix } from "@openclaw/net-policy/url-protocol";
+import { realpathViaExistingPrefix } from "../infra/path-containment.js";
+import { relativePathEscapesRoot } from "../infra/path-guards.js";
+import { maybeLocalPathFromSource } from "./inbound-media-path.js";
+import {
+  MediaReferenceError,
+  normalizeMediaReferenceSource,
+  parseInboundMediaUri,
+} from "./inbound-media-uri.js";
+import { getMediaDir } from "./store-path.js";
+import { resolveMediaBufferPath } from "./store.js";
 
-export type MediaReferenceErrorCode = "invalid-path" | "path-not-allowed";
+export {
+  MediaReferenceError,
+  normalizeMediaReferenceSource,
+  parseInboundMediaUri,
+} from "./inbound-media-uri.js";
 
-export class MediaReferenceError extends Error {
-  code: MediaReferenceErrorCode;
-
-  constructor(code: MediaReferenceErrorCode, message: string, options?: ErrorOptions) {
-    super(message, options);
-    this.code = code;
-    this.name = "MediaReferenceError";
-  }
-}
-
-export type InboundMediaReference = {
-  id: string;
-  normalizedSource: string;
-  physicalPath: string;
-  sourceType: "uri" | "path";
-};
-
-export function normalizeMediaReferenceSource(source: string): string {
-  const trimmed = source.trim();
-  if (/^media:\/\//i.test(trimmed)) {
-    return trimmed;
-  }
-  return trimmed.replace(/^\s*MEDIA\s*:\s*/i, "").trim();
-}
-
-export type MediaReferenceSourceInfo = {
-  hasScheme: boolean;
+/** Classifies media reference schemes before local resolution or sandbox rewriting. */
+export function classifyMediaReferenceSource(
+  source: string,
+  options?: { allowDataUrl?: boolean },
+): {
   hasUnsupportedScheme: boolean;
   isDataUrl: boolean;
   isFileUrl: boolean;
   isHttpUrl: boolean;
   isMediaStoreUrl: boolean;
   looksLikeWindowsDrivePath: boolean;
-};
-
-export function classifyMediaReferenceSource(
-  source: string,
-  options?: { allowDataUrl?: boolean },
-): MediaReferenceSourceInfo {
+} {
   const allowDataUrl = options?.allowDataUrl ?? true;
   const looksLikeWindowsDrivePath = /^[a-zA-Z]:[\\/]/.test(source);
   const hasScheme = /^[a-z][a-z0-9+.-]*:/i.test(source);
   const isFileUrl = /^file:/i.test(source);
-  const isHttpUrl = /^https?:\/\//i.test(source);
+  const isHttpUrl = hasHttpUrlPrefix(source);
   const isDataUrl = /^data:/i.test(source);
   const isMediaStoreUrl = /^media:\/\//i.test(source);
   const hasUnsupportedScheme =
@@ -59,7 +44,6 @@ export function classifyMediaReferenceSource(
     !isMediaStoreUrl &&
     !(allowDataUrl && isDataUrl);
   return {
-    hasScheme,
     hasUnsupportedScheme,
     isDataUrl,
     isFileUrl,
@@ -69,78 +53,38 @@ export function classifyMediaReferenceSource(
   };
 }
 
-function maybeLocalPathFromSource(source: string): string | null {
-  if (/^file:/i.test(source)) {
-    try {
-      return safeFileURLToPath(source);
-    } catch {
-      return null;
-    }
+/** Rewrites inbound media-store URIs to sandbox-relative paths for staged agent inputs. */
+export function resolveMediaReferenceSandboxPath(
+  source: string,
+  inboundDir = "media/inbound",
+): { resolved: string; rewrittenFrom?: string } {
+  const normalizedSource = normalizeMediaReferenceSource(source);
+  const uri = parseInboundMediaUri(normalizedSource);
+  if (!uri) {
+    return { resolved: normalizedSource };
   }
-  if (source.startsWith("~")) {
-    return resolveUserPath(source);
-  }
-  if (path.isAbsolute(source)) {
-    return source;
-  }
-  return null;
-}
-
-async function resolveInboundMediaUri(
-  normalizedSource: string,
-): Promise<InboundMediaReference | null> {
-  if (!/^media:\/\//i.test(normalizedSource)) {
-    return null;
-  }
-
-  let parsed: URL;
-  try {
-    parsed = new URL(normalizedSource);
-  } catch (err) {
-    throw new MediaReferenceError("invalid-path", `Invalid media URI: ${normalizedSource}`, {
-      cause: err,
-    });
-  }
-
-  if (parsed.hostname !== "inbound") {
-    throw new MediaReferenceError(
-      "path-not-allowed",
-      `Unsupported media URI location: ${parsed.hostname || "(missing)"}`,
-    );
-  }
-
-  let id: string;
-  try {
-    id = decodeURIComponent(parsed.pathname.replace(/^\/+/, ""));
-  } catch (err) {
-    throw new MediaReferenceError("invalid-path", `Invalid media URI: ${normalizedSource}`, {
-      cause: err,
-    });
-  }
-
-  if (!id || id.includes("/") || id.includes("\\")) {
-    throw new MediaReferenceError("invalid-path", `Invalid media URI: ${normalizedSource}`);
-  }
-
   return {
-    id,
-    normalizedSource,
-    physicalPath: await resolveInboundMediaPath(id, normalizedSource),
-    sourceType: "uri",
+    resolved: path.posix.join(inboundDir.replace(/\\/g, "/"), uri.id),
+    rewrittenFrom: uri.normalizedSource,
   };
 }
 
-export async function resolveInboundMediaReference(
-  source: string,
-): Promise<InboundMediaReference | null> {
+/** Resolves inbound media:// URIs or first-level inbound file paths to concrete store files. */
+export async function resolveInboundMediaReference(source: string): Promise<{
+  id: string;
+  physicalPath: string;
+} | null> {
   const normalizedSource = normalizeMediaReferenceSource(source);
   if (!normalizedSource) {
     return null;
   }
 
-  const uriSource = await resolveInboundMediaUri(normalizedSource);
-  if (uriSource) {
-    return uriSource;
+  const uri = parseInboundMediaUri(normalizedSource);
+  if (uri) {
+    return {
+      id: uri.id,
+      physicalPath: await resolveInboundMediaPath(uri.id, uri.normalizedSource),
+    };
   }
 
   const localPath = maybeLocalPathFromSource(normalizedSource);
@@ -148,24 +92,44 @@ export async function resolveInboundMediaReference(
     return null;
   }
 
-  const inboundDir = path.resolve(getMediaDir(), "inbound");
-  const resolvedPath = path.resolve(localPath);
-  const rel = path.relative(inboundDir, resolvedPath);
-  if (!rel || rel.startsWith("..") || path.isAbsolute(rel) || rel.includes(path.sep)) {
+  const rawInboundDir = path.resolve(getMediaDir(), "inbound");
+  const rawResolvedPath = path.resolve(localPath);
+  const rawRel = path.relative(rawInboundDir, rawResolvedPath);
+  // Canonical fallback catches symlinks and moved state dirs before accepting direct paths. Both
+  // sides use the same existing-prefix spelling so a missing file still matches its store.
+  let rel = rawRel;
+  if (!rawRel || relativePathEscapesRoot(rawRel)) {
+    const [canonicalInboundDir, canonicalPath] = await Promise.all([
+      realpathViaExistingPrefix(rawInboundDir),
+      realpathViaExistingPrefix(localPath),
+    ]);
+    if (!canonicalInboundDir || !canonicalPath) {
+      return null;
+    }
+    rel = path.relative(canonicalInboundDir, canonicalPath);
+  }
+  if (!rel || relativePathEscapesRoot(rel) || rel.includes(path.sep)) {
     return null;
   }
 
   return {
     id: rel,
-    normalizedSource,
     physicalPath: await resolveInboundMediaPath(rel, normalizedSource),
-    sourceType: "path",
   };
 }
 
-export async function resolveMediaReferenceLocalPath(source: string): Promise<string> {
+/** Resolves a media reference while preserving whether it belongs to the inbound store. */
+export async function resolveMediaReferenceLocalPathInfo(source: string) {
   const normalizedSource = normalizeMediaReferenceSource(source);
-  return (await resolveInboundMediaReference(normalizedSource))?.physicalPath ?? normalizedSource;
+  const inboundReference = await resolveInboundMediaReference(normalizedSource);
+  return inboundReference
+    ? { kind: "inbound" as const, path: inboundReference.physicalPath }
+    : { kind: "local" as const, path: normalizedSource };
+}
+
+/** Converts inbound media references for callers that need a direct local file path. */
+export async function resolveMediaReferenceLocalPath(source: string): Promise<string> {
+  return (await resolveMediaReferenceLocalPathInfo(source)).path;
 }
 
 async function resolveInboundMediaPath(id: string, source: string): Promise<string> {

@@ -1,48 +1,55 @@
+/** Tests channel-specific runtime config secret collectors. */
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { OpenClawConfig } from "../config/config.js";
 import type { ResolverContext } from "./runtime-shared.js";
 
 const getBootstrapChannelSecrets = vi.fn();
-const loadBundledChannelSecretContractApi = vi.fn();
+const loadChannelSecretContractApi = vi.fn();
 
 vi.mock("../channels/plugins/bootstrap-registry.js", () => ({
   getBootstrapChannelSecrets,
 }));
 
 vi.mock("./channel-contract-api.js", () => ({
-  loadBundledChannelSecretContractApi,
+  loadChannelSecretContractApi,
 }));
 
 describe("runtime channel config collectors", () => {
   beforeEach(() => {
     getBootstrapChannelSecrets.mockReset();
-    loadBundledChannelSecretContractApi.mockReset();
+    loadChannelSecretContractApi.mockReset();
   });
 
   it("uses the bundled channel contract-api collector when bootstrap secrets are unavailable", async () => {
     const { collectChannelConfigAssignments } =
       await import("./runtime-config-collectors-channels.js");
     const collectRuntimeConfigAssignments = vi.fn();
-    loadBundledChannelSecretContractApi.mockReturnValue({
+    loadChannelSecretContractApi.mockReturnValue({
       collectRuntimeConfigAssignments,
     });
     getBootstrapChannelSecrets.mockReturnValue(undefined);
-
-    collectChannelConfigAssignments({
-      config: {
-        channels: {
-          bluebubbles: {
-            accounts: {
-              ops: {},
-            },
+    const config = {
+      channels: {
+        imessage: {
+          accounts: {
+            ops: {},
           },
         },
-      } as OpenClawConfig,
+      },
+    } as OpenClawConfig;
+
+    await collectChannelConfigAssignments({
+      config,
       defaults: undefined,
       context: {} as ResolverContext,
     });
 
-    expect(loadBundledChannelSecretContractApi).toHaveBeenCalledWith("bluebubbles");
+    expect(loadChannelSecretContractApi).toHaveBeenCalledWith({
+      channelId: "imessage",
+      config,
+      env: undefined,
+      loadablePluginOrigins: undefined,
+    });
     expect(collectRuntimeConfigAssignments).toHaveBeenCalledOnce();
     expect(getBootstrapChannelSecrets).not.toHaveBeenCalled();
   });
@@ -51,23 +58,29 @@ describe("runtime channel config collectors", () => {
     const { collectChannelConfigAssignments } =
       await import("./runtime-config-collectors-channels.js");
     const collectRuntimeConfigAssignments = vi.fn();
-    loadBundledChannelSecretContractApi.mockReturnValue(undefined);
+    loadChannelSecretContractApi.mockReturnValue(undefined);
     getBootstrapChannelSecrets.mockReturnValue({
       collectRuntimeConfigAssignments,
     });
+    const config = {
+      channels: {
+        legacy: {},
+      },
+    } as OpenClawConfig;
 
-    collectChannelConfigAssignments({
-      config: {
-        channels: {
-          legacy: {},
-        },
-      } as OpenClawConfig,
+    await collectChannelConfigAssignments({
+      config,
       defaults: undefined,
       context: {} as ResolverContext,
     });
 
-    expect(loadBundledChannelSecretContractApi).toHaveBeenCalledWith("legacy");
-    expect(getBootstrapChannelSecrets).toHaveBeenCalledWith("legacy");
+    expect(loadChannelSecretContractApi).toHaveBeenCalledWith({
+      channelId: "legacy",
+      config,
+      env: undefined,
+      loadablePluginOrigins: undefined,
+    });
+    expect(getBootstrapChannelSecrets).toHaveBeenCalledWith("legacy", undefined);
     expect(collectRuntimeConfigAssignments).toHaveBeenCalledOnce();
   });
 });

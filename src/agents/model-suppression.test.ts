@@ -1,46 +1,80 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createDeferred } from "../../test/helpers/promise.js";
+import { createPluginMetadataSnapshot } from "../config/plugin-auto-enable.test-helpers.js";
 
 const mocks = vi.hoisted(() => ({
-  resolveManifestBuiltInModelSuppression: vi.fn(),
+  buildManifestBuiltInModelSuppressionResolver: vi.fn(),
 }));
 
 vi.mock("../plugins/manifest-model-suppression.js", () => ({
-  resolveManifestBuiltInModelSuppression: mocks.resolveManifestBuiltInModelSuppression,
+  buildManifestBuiltInModelSuppressionResolver: mocks.buildManifestBuiltInModelSuppressionResolver,
 }));
 
-import { shouldSuppressBuiltInModel } from "./model-suppression.js";
+import { getCurrentPluginMetadataSnapshot } from "../plugins/current-plugin-metadata-snapshot.js";
+import { setCurrentPluginMetadataSnapshot } from "../plugins/current-plugin-metadata.test-support.js";
+import { clearPluginMetadataLifecycleCaches } from "../plugins/plugin-metadata-lifecycle.js";
+import { withPluginRuntimeGenerationScope } from "../plugins/runtime/generation-scope.js";
+import {
+  buildShouldSuppressBuiltInModelCore,
+  resolveBuiltInModelSuppressionFromManifest,
+} from "./model-suppression.js";
 
 describe("model suppression", () => {
   beforeEach(() => {
-    mocks.resolveManifestBuiltInModelSuppression.mockReset();
+    clearPluginMetadataLifecycleCaches();
+    mocks.buildManifestBuiltInModelSuppressionResolver.mockReset();
   });
 
-  it("uses manifest suppression", () => {
-    mocks.resolveManifestBuiltInModelSuppression.mockReturnValueOnce({
-      suppress: true,
-      errorMessage: "manifest suppression",
+  afterEach(() => setCurrentPluginMetadataSnapshot(undefined));
+
+  it("reads each concurrent generation's suppression rules across A/B/A interleaving", async () => {
+    const config = {};
+    const snapshotOptions = { config, manifestRegistry: { plugins: [], diagnostics: [] } };
+    const snapshotA = createPluginMetadataSnapshot(snapshotOptions);
+    const snapshotB = createPluginMetadataSnapshot(snapshotOptions);
+    const resolve = () =>
+      resolveBuiltInModelSuppressionFromManifest({
+        provider: "openai",
+        id: "generation-model",
+        config,
+      })?.suppress;
+    setCurrentPluginMetadataSnapshot(snapshotB, { config });
+    mocks.buildManifestBuiltInModelSuppressionResolver.mockImplementation(() => {
+      const snapshot = getCurrentPluginMetadataSnapshot({ config, env: process.env });
+      return () => (snapshot === snapshotA ? { suppress: true } : undefined);
     });
+    const holdA = createDeferred();
+    const aReady = createDeferred();
+    const resultA = withPluginRuntimeGenerationScope({ metadataSnapshot: snapshotA }, async () => {
+      const result = resolve();
+      aReady.resolve();
+      await holdA.promise;
+      return [result, resolve()];
+    });
+    await aReady.promise;
 
-    expect(
-      shouldSuppressBuiltInModel({
-        provider: "openai",
-        id: "gpt-5.3-codex-spark",
-        config: {},
-      }),
-    ).toBe(true);
+    const resultB = await withPluginRuntimeGenerationScope(
+      { metadataSnapshot: snapshotB },
+      async () => resolve(),
+    );
+    holdA.resolve();
 
-    expect(mocks.resolveManifestBuiltInModelSuppression).toHaveBeenCalledOnce();
+    await expect(resultA).resolves.toEqual([true, true]);
+    expect(resultB).toBeUndefined();
+    expect(mocks.buildManifestBuiltInModelSuppressionResolver).toHaveBeenCalledTimes(3);
   });
 
-  it("does not run deprecated runtime suppression hooks", () => {
-    expect(
-      shouldSuppressBuiltInModel({
-        provider: "openai",
-        id: "gpt-5.3-codex-spark",
-        config: {},
-      }),
-    ).toBe(false);
+  it("reuses the manifest owner for repeated model decisions", () => {
+    const resolver = vi.fn().mockReturnValueOnce({ suppress: true }).mockReturnValueOnce(undefined);
+    const config = {};
+    mocks.buildManifestBuiltInModelSuppressionResolver.mockReturnValueOnce(resolver);
 
-    expect(mocks.resolveManifestBuiltInModelSuppression).toHaveBeenCalledOnce();
+    const shouldSuppress = buildShouldSuppressBuiltInModelCore({ config });
+
+    expect(shouldSuppress({ provider: "bedrock", id: "Claude-3" })).toBe(true);
+    expect(shouldSuppress({ provider: "aws-bedrock", id: "claude-4" })).toBe(false);
+    expect(mocks.buildManifestBuiltInModelSuppressionResolver.mock.calls).toEqual([
+      [{ config, env: process.env }],
+    ]);
   });
 });

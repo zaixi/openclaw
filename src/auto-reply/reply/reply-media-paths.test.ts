@@ -1,13 +1,29 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { pathToFileURL } from "node:url";
+import { isRecord } from "@openclaw/normalization-core/record-coerce";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import * as globals from "../../globals.js";
+import { collectReplyMediaEntries } from "../../infra/outbound/reply-media-entries.js";
+import { HostReadMediaTypeError, LocalMediaAccessError } from "../../media/local-media-access.js";
+import { captureEnv, setTestEnvValue } from "../../test-utils/env.js";
+import {
+  getReplyPayloadMetadata,
+  setReplyPayloadMetadata,
+  type ReplyMediaAttachment,
+  type ReplyPayload,
+} from "../reply-payload.js";
 
 const ensureSandboxWorkspaceForSession = vi.hoisted(() => vi.fn());
 const resolveOutboundAttachmentFromUrl = vi.hoisted(() => vi.fn());
-const resolveAgentScopedOutboundMediaAccess = vi.hoisted(() => vi.fn());
+const resolveAgentScopedHostOutboundMediaAccess = vi.hoisted(() => vi.fn());
+const stateDirEnvSnapshot = captureEnv(["OPENCLAW_STATE_DIR"]);
 
-vi.mock("../../agents/sandbox.js", () => ({
+vi.mock("../../agents/sandbox/context.js", async () => ({
+  ...(await vi.importActual<typeof import("../../agents/sandbox/context.js")>(
+    "../../agents/sandbox/context.js",
+  )),
   ensureSandboxWorkspaceForSession,
 }));
 
@@ -16,474 +32,376 @@ vi.mock("../../media/outbound-attachment.js", () => ({
 }));
 
 vi.mock("../../media/read-capability.js", () => ({
-  resolveAgentScopedOutboundMediaAccess,
+  resolveAgentScopedHostOutboundMediaAccess,
 }));
 
+import { normalizeReplyPayloadDirectives } from "./reply-delivery.js";
+import { parseReplyDirectives } from "./reply-directives.js";
 import { createReplyMediaPathNormalizer } from "./reply-media-paths.js";
 
-describe("createReplyMediaPathNormalizer", () => {
-  beforeEach(() => {
-    ensureSandboxWorkspaceForSession.mockReset().mockResolvedValue(null);
-    resolveOutboundAttachmentFromUrl.mockReset().mockImplementation(async (mediaUrl: string) => ({
-      path: path.join("/tmp/outbound-media", path.basename(mediaUrl.replace(/^file:\/\//i, ""))),
+function requireRecord(value: unknown, label: string): Record<string, unknown> {
+  if (!isRecord(value)) {
+    throw new Error(`${label} was not an object`);
+  }
+  return value;
+}
+
+function expectMedia(result: ReplyPayload, mediaUrl: string, mediaUrls = [mediaUrl]): void {
+  expect([result.mediaUrl, result.mediaUrls]).toEqual([mediaUrl, mediaUrls]);
+}
+
+function expectNoMedia(result: ReplyPayload): void {
+  expect([result.mediaUrl, result.mediaUrls]).toEqual([undefined, undefined]);
+}
+
+function expectOutboundAttachmentCall(
+  index: number,
+  mediaUrl: string,
+  mediaMaxBytes = 5 * 1024 * 1024,
+): Record<string, unknown> {
+  const call = resolveOutboundAttachmentFromUrl.mock.calls[index] as unknown[] | undefined;
+  if (!call) {
+    throw new Error(`missing outbound attachment call ${index + 1}`);
+  }
+  expect(call[0]).toBe(mediaUrl);
+  expect(call[1]).toBe(mediaMaxBytes);
+  return requireRecord(call[2], "outbound attachment options");
+}
+
+type NormalizerOptions = Parameters<typeof createReplyMediaPathNormalizer>[0];
+const sandboxWorkspace = {
+  workspaceDir: "/tmp/sandboxes/session-1",
+  containerWorkdir: "/workspace",
+};
+
+function createTestReplyMediaNormalizer(overrides: Partial<NormalizerOptions> = {}) {
+  return createReplyMediaPathNormalizer({
+    cfg: {},
+    sessionKey: "session-key",
+    workspaceDir: "/tmp/agent-workspace",
+    ...overrides,
+  });
+}
+
+const normalizeMedia = (mediaUrls: string[], options?: Partial<NormalizerOptions>) =>
+  createTestReplyMediaNormalizer(options)({ mediaUrls });
+
+beforeEach(() => {
+  ensureSandboxWorkspaceForSession.mockReset().mockResolvedValue(null);
+  resolveOutboundAttachmentFromUrl.mockReset().mockImplementation(async (mediaUrl: string) => ({
+    path: path.join("/tmp/outbound-media", path.basename(mediaUrl.replace(/^file:\/\//i, ""))),
+    contentType: mediaUrl.endsWith(".mp3") ? "audio/mpeg" : "image/png",
+  }));
+  resolveAgentScopedHostOutboundMediaAccess
+    .mockReset()
+    .mockImplementation(({ workspaceDir }: { workspaceDir?: string }) => ({
+      workspaceDir,
+      localRoots: workspaceDir ? [workspaceDir] : undefined,
+      readFile: async () => Buffer.from("image"),
     }));
-    resolveAgentScopedOutboundMediaAccess
-      .mockReset()
-      .mockImplementation(({ workspaceDir }: { workspaceDir?: string }) => ({
-        workspaceDir,
-        localRoots: workspaceDir ? [workspaceDir] : undefined,
-        readFile: async () => Buffer.from("image"),
-      }));
-    vi.unstubAllEnvs();
+});
+
+afterEach(() => {
+  stateDirEnvSnapshot.restore();
+  vi.restoreAllMocks();
+});
+
+it("stages workspace-relative media and preserves reply metadata", async () => {
+  const mirror = {
+    sessionKey: "main",
+    text: "Here is the image",
+    mediaUrls: ["./out/photo.png"],
+    idempotencyKey: "source-reply:0",
+  };
+  const payload = setReplyPayloadMetadata(
+    { text: mirror.text, mediaUrls: ["./out/photo.png"] },
+    { sourceReplyTranscriptMirror: mirror },
+  );
+  const expectedMirror = structuredClone(mirror);
+  const result = await createTestReplyMediaNormalizer()(payload);
+  expect(result).not.toBe(payload);
+  expect(getReplyPayloadMetadata(result)?.sourceReplyTranscriptMirror).toEqual(expectedMirror);
+  expectMedia(result, "/tmp/outbound-media/photo.png");
+  const options = expectOutboundAttachmentCall(
+    0,
+    path.join("/tmp/agent-workspace", "out", "photo.png"),
+  );
+  const mediaAccess = requireRecord(options.mediaAccess, "media access");
+  expect(mediaAccess.workspaceDir).toBe("/tmp/agent-workspace");
+  expect(result.trustedLocalMedia).toBe(true);
+  expect(result.attachments).toEqual([
+    { name: "photo.png", mimeType: "image/png", trustedLocalMedia: true },
+  ]);
+});
+
+it("stages encoded file URL directives without allowing raw host file URLs", async () => {
+  const workspaceDir = path.resolve("agent-workspace");
+  const fileName = "café 100% image.png";
+  const filePath = path.join(workspaceDir, fileName);
+  const fileUrl = pathToFileURL(filePath).href;
+  const normalize = createReplyMediaPathNormalizer({ cfg: {}, workspaceDir });
+
+  const result = await normalize(parseReplyDirectives(`Caption\nMEDIA:${fileUrl}`));
+
+  const stagedPath = path.join("/tmp/outbound-media", fileName);
+  expectMedia(result, stagedPath, [stagedPath]);
+  expect(result.text).toBe("Caption");
+  expectOutboundAttachmentCall(0, filePath);
+
+  expectNoMedia(await normalize({ mediaUrls: [fileUrl] }));
+  expect(resolveOutboundAttachmentFromUrl).toHaveBeenCalledTimes(1);
+});
+
+it("does not grant local-media trust to remote-only replies", async () => {
+  const result = await normalizeMedia(["https://example.com/voice.mp3"]);
+  expect(result.trustedLocalMedia).toBeUndefined();
+});
+
+it("maps a custom backend workdir to the host sandbox workspace before staging", async () => {
+  const containerWorkdir = "/remote/agent";
+  ensureSandboxWorkspaceForSession.mockResolvedValue({ ...sandboxWorkspace, containerWorkdir });
+  const fileUrl = `file://${containerWorkdir}/screens/final%20image.png`;
+  const result = await normalizeMedia(
+    ["./out/photo.png", fileUrl, ...(parseReplyDirectives(`MEDIA:${fileUrl}`).mediaUrls ?? [])],
+    { agentId: "finance" },
+  );
+
+  expect(ensureSandboxWorkspaceForSession).toHaveBeenCalledWith(
+    expect.objectContaining({ agentId: "finance" }),
+    undefined,
+  );
+  expectMedia(result, "/tmp/outbound-media/photo.png", [
+    "/tmp/outbound-media/photo.png",
+    "/tmp/outbound-media/final image.png",
+  ]);
+  expectOutboundAttachmentCall(0, path.join("/tmp/sandboxes/session-1", "out", "photo.png"));
+  expectOutboundAttachmentCall(
+    1,
+    path.join("/tmp/sandboxes/session-1", "screens", "final image.png"),
+  );
+  expect(resolveAgentScopedHostOutboundMediaAccess).toHaveBeenCalledWith(
+    expect.objectContaining({ sessionWorkspaceDir: "/tmp/sandboxes/session-1" }),
+  );
+});
+
+it("maps explicitly supplied backend workdirs without rediscovering the sandbox", async () => {
+  const result = await normalizeMedia(["/sandbox/screens/final.png"], {
+    sandboxRoot: "/tmp/sandboxes/session-1",
+    sandboxContainerWorkdir: "/sandbox",
   });
 
-  it("stages workspace-relative media through shared outbound attachment loading", async () => {
-    const normalize = createReplyMediaPathNormalizer({
-      cfg: {},
-      sessionKey: "session-key",
-      workspaceDir: "/tmp/agent-workspace",
-    });
+  expectMedia(result, "/tmp/outbound-media/final.png");
+  expectOutboundAttachmentCall(0, path.join("/tmp/sandboxes/session-1", "screens", "final.png"));
+  expect(ensureSandboxWorkspaceForSession).not.toHaveBeenCalled();
+});
 
-    const result = await normalize({
-      mediaUrls: ["./out/photo.png"],
-    });
+it("drops sandbox-mapped media when staging fails instead of retrying the workspace fallback", async () => {
+  ensureSandboxWorkspaceForSession.mockResolvedValue(sandboxWorkspace);
+  resolveOutboundAttachmentFromUrl.mockRejectedValueOnce(new Error("media too large"));
+  const result = await normalizeMedia(["./out/photo.png"]);
+  expectNoMedia(result);
+  expect(resolveOutboundAttachmentFromUrl).toHaveBeenCalledTimes(1);
+  expectOutboundAttachmentCall(0, path.join("/tmp/sandboxes/session-1", "out", "photo.png"));
+  expect(result.text).toBe("⚠️ photo.png: Delivery failed. Try sending this file again.");
+});
 
-    expect(result).toMatchObject({
-      mediaUrl: "/tmp/outbound-media/photo.png",
-      mediaUrls: ["/tmp/outbound-media/photo.png"],
-    });
-    expect(resolveOutboundAttachmentFromUrl).toHaveBeenCalledWith(
-      path.join("/tmp/agent-workspace", "out", "photo.png"),
-      5 * 1024 * 1024,
-      expect.objectContaining({
-        mediaAccess: expect.objectContaining({
-          workspaceDir: "/tmp/agent-workspace",
-        }),
-      }),
-    );
+it.each<
+  [
+    string,
+    string,
+    (typeof sandboxWorkspace & { workspaceAccess?: "none" })?,
+    Partial<NormalizerOptions>?,
+  ]
+>([
+  ["host file URL with sandbox", "file:///Users/peter/Documents/report.pdf", sandboxWorkspace],
+  [
+    "unmapped absolute host path",
+    "/Users/peter/Documents/report.pdf",
+    sandboxWorkspace,
+    { cfg: { tools: { fs: { workspaceOnly: false } } } },
+  ],
+  [
+    "unmounted host workspace",
+    "/Users/peter/.openclaw/workspace/reports/screenshot.png",
+    { ...sandboxWorkspace, workspaceAccess: "none" },
+    { workspaceDir: "/Users/peter/.openclaw/workspace" },
+  ],
+  ["workspace traversal", "../../etc/passwd"],
+  ["sandbox traversal", "../../etc/passwd", sandboxWorkspace],
+])("rejects %s before attachment loading", async (_name, mediaUrl, sandbox, options) => {
+  ensureSandboxWorkspaceForSession.mockResolvedValue(sandbox ?? null);
+  const result = await normalizeMedia([mediaUrl], options);
+  expectNoMedia(result);
+  expect(resolveOutboundAttachmentFromUrl).not.toHaveBeenCalled();
+});
+
+it("stages media using mounted workspace before sandbox mapping", async () => {
+  const source = "/Users/peter/.openclaw/workspace/reports/screenshot.png";
+  ensureSandboxWorkspaceForSession.mockResolvedValue({
+    ...sandboxWorkspace,
+    workspaceAccess: "rw",
   });
+  const workspaceDir = "/Users/peter/.openclaw/workspace";
+  const result = await normalizeMedia([source], { workspaceDir });
+  const stagedPath = path.join("/tmp/outbound-media", path.basename(source));
+  expectMedia(result, stagedPath, [stagedPath]);
+  expectOutboundAttachmentCall(0, path.resolve(workspaceDir, source));
+});
 
-  it("maps sandbox-relative media back to the host sandbox workspace before staging", async () => {
-    ensureSandboxWorkspaceForSession.mockResolvedValue({
-      workspaceDir: "/tmp/sandboxes/session-1",
-      containerWorkdir: "/workspace",
-    });
-    const normalize = createReplyMediaPathNormalizer({
-      cfg: {},
-      sessionKey: "session-key",
-      workspaceDir: "/tmp/agent-workspace",
-    });
+it("keeps managed media and source spelling", async () => {
+  const source = "/Users/peter/.openclaw/media/tool-image-generation/./generated.png";
+  const normalized = "/Users/peter/.openclaw/media/tool-image-generation/generated.png";
+  setTestEnvValue("OPENCLAW_STATE_DIR", "/Users/peter/.openclaw");
+  const result = await normalizeMedia([source]);
+  expectMedia(result, normalized);
+  expect(
+    collectReplyMediaEntries(result, result.mediaUrls).map((entry) => entry.sourceUrls),
+  ).toEqual([[source]]);
+  expect(resolveOutboundAttachmentFromUrl).not.toHaveBeenCalled();
+});
 
-    const result = await normalize({
-      mediaUrls: ["./out/photo.png", "file:///workspace/screens/final.png"],
-    });
-
-    expect(result).toMatchObject({
-      mediaUrl: "/tmp/outbound-media/photo.png",
-      mediaUrls: ["/tmp/outbound-media/photo.png", "/tmp/outbound-media/final.png"],
-    });
-    expect(resolveOutboundAttachmentFromUrl).toHaveBeenNthCalledWith(
-      1,
-      path.join("/tmp/sandboxes/session-1", "out", "photo.png"),
-      5 * 1024 * 1024,
-      expect.any(Object),
-    );
-    expect(resolveOutboundAttachmentFromUrl).toHaveBeenNthCalledWith(
-      2,
-      path.join("/tmp/sandboxes/session-1", "screens", "final.png"),
-      5 * 1024 * 1024,
-      expect.any(Object),
-    );
-  });
-
-  it("drops sandbox-mapped media when staging fails instead of retrying the workspace fallback", async () => {
-    ensureSandboxWorkspaceForSession.mockResolvedValue({
-      workspaceDir: "/tmp/sandboxes/session-1",
-      containerWorkdir: "/workspace",
-    });
-    resolveOutboundAttachmentFromUrl.mockRejectedValueOnce(new Error("media too large"));
-    const normalize = createReplyMediaPathNormalizer({
-      cfg: {},
-      sessionKey: "session-key",
-      workspaceDir: "/tmp/agent-workspace",
-    });
-
-    const result = await normalize({
-      mediaUrls: ["./out/photo.png"],
-    });
-
-    expect(result).toMatchObject({
-      mediaUrl: undefined,
-      mediaUrls: undefined,
-    });
-    expect(resolveOutboundAttachmentFromUrl).toHaveBeenCalledTimes(1);
-    expect(resolveOutboundAttachmentFromUrl).toHaveBeenCalledWith(
-      path.join("/tmp/sandboxes/session-1", "out", "photo.png"),
-      5 * 1024 * 1024,
-      expect.any(Object),
-    );
-    expect(result.text).toBe("⚠️ Media failed.");
-  });
-
-  it("drops host file URLs when no sandbox mapping applies", async () => {
-    const normalize = createReplyMediaPathNormalizer({
-      cfg: {},
-      sessionKey: "session-key",
-      workspaceDir: "/tmp/agent-workspace",
-    });
-
-    const result = await normalize({
-      mediaUrls: ["file:///Users/peter/Documents/report.pdf"],
-    });
-
-    expect(result).toMatchObject({
-      mediaUrl: undefined,
-      mediaUrls: undefined,
-    });
+it("drops managed outbound media symlinks escaping the shared media root without sandbox mapping", async () => {
+  if (process.platform === "win32") {
+    return;
+  }
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-reply-media-state-"));
+  const outsideDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-reply-media-outside-"));
+  const outsideFile = path.join(outsideDir, "secret.png");
+  const symlinkPath = path.join(stateDir, "media", "outbound", "linked-secret.png");
+  try {
+    await fs.mkdir(path.dirname(symlinkPath), { recursive: true });
+    await fs.writeFile(outsideFile, "secret", "utf8");
+    await fs.symlink(outsideFile, symlinkPath);
+    setTestEnvValue("OPENCLAW_STATE_DIR", stateDir);
+    const result = await normalizeMedia([symlinkPath]);
+    expectNoMedia(result);
     expect(resolveOutboundAttachmentFromUrl).not.toHaveBeenCalled();
-  });
+  } finally {
+    await fs.rm(symlinkPath, { force: true });
+    await fs.rm(outsideDir, { recursive: true, force: true });
+    await fs.rm(stateDir, { recursive: true, force: true });
+  }
+});
 
-  it("drops host file URLs even when sandbox exists", async () => {
-    ensureSandboxWorkspaceForSession.mockResolvedValue({
-      workspaceDir: "/tmp/sandboxes/session-1",
-      containerWorkdir: "/workspace",
-    });
-    const normalize = createReplyMediaPathNormalizer({
-      cfg: {},
-      sessionKey: "session-key",
-      workspaceDir: "/tmp/agent-workspace",
-    });
+it("drops media for host-read media type rejection", async () => {
+  const logSpy = vi.spyOn(globals, "logVerbose").mockImplementation(() => {});
+  resolveOutboundAttachmentFromUrl.mockRejectedValueOnce(
+    new HostReadMediaTypeError("private_media_error"),
+  );
+  const result = await normalizeMedia(["./private_media_source/settings.toml"]);
+  expectNoMedia(result);
+  expect(result.text).toBe(
+    "⚠️ settings.toml: Rejected by the local attachment allowlist. Send a supported file type.",
+  );
+  expect(getReplyPayloadMetadata(result)?.assistantMediaFailures).toMatchObject([
+    { code: "unsupported-format", label: "settings.toml" },
+  ]);
+  expect(logSpy).toHaveBeenCalledWith("dropping blocked reply media: reason=unsupported-format");
+  expect(JSON.stringify(logSpy.mock.calls)).not.toContain("private_media_");
+});
 
-    const result = await normalize({
-      mediaUrls: ["file:///Users/peter/Documents/report.pdf"],
-    });
+it("keeps surviving media and appends a named receipt for each dropped item", async () => {
+  const localSource = "./out/clip.mp4";
+  const stagedSource = "/tmp/outbound-media/clip.mp4";
+  const remoteSource = "https://example.com/ok.png";
+  resolveOutboundAttachmentFromUrl
+    .mockRejectedValueOnce(new LocalMediaAccessError("not-found", "missing test fixture"))
+    .mockResolvedValueOnce({ path: stagedSource, contentType: "video/mp4" });
+  const localAttachment: ReplyMediaAttachment = {
+    type: "video",
+    path: localSource,
+    url: localSource,
+    mediaUrl: localSource,
+    filePath: localSource,
+    name: "Local clip.mp4",
+    mimeType: "video/mp4",
+    durationMs: 1_500,
+    width: 640,
+    height: 360,
+  };
+  const remoteAttachment = { url: remoteSource, name: "Remote chart.png", mimeType: "image/png" };
+  const payload: ReplyPayload = {
+    text: "Here is the surviving attachment",
+    mediaUrls: ["./out/missing.png", remoteSource, localSource],
+    attachments: [localAttachment, remoteAttachment],
+  };
+  const original = structuredClone(payload);
 
-    expect(result).toMatchObject({
-      mediaUrl: undefined,
-      mediaUrls: undefined,
-    });
-    expect(resolveOutboundAttachmentFromUrl).not.toHaveBeenCalled();
-  });
+  const result = await createTestReplyMediaNormalizer()(payload);
 
-  it("drops absolute host-local media paths when sandbox mapping fails", async () => {
-    ensureSandboxWorkspaceForSession.mockResolvedValue({
-      workspaceDir: "/tmp/sandboxes/session-1",
-      containerWorkdir: "/workspace",
-    });
-    const normalize = createReplyMediaPathNormalizer({
-      cfg: { tools: { fs: { workspaceOnly: false } } },
-      sessionKey: "session-key",
-      workspaceDir: "/tmp/agent-workspace",
-    });
+  expect(result.text).toBe(
+    "Here is the surviving attachment\n⚠️ missing.png: File not found. Check the path and try again.",
+  );
+  expectMedia(result, remoteSource, [remoteSource, stagedSource]);
+  expect(result.attachments).toEqual([
+    remoteAttachment,
+    {
+      ...localAttachment,
+      path: stagedSource,
+      url: stagedSource,
+      mediaUrl: stagedSource,
+      filePath: stagedSource,
+      trustedLocalMedia: true,
+    },
+  ]);
+  expect(payload).toEqual(original);
+});
 
-    const result = await normalize({
-      mediaUrls: ["/Users/peter/Documents/report.pdf"],
-    });
-
-    expect(result).toMatchObject({
-      mediaUrl: undefined,
-      mediaUrls: undefined,
-    });
-    expect(resolveOutboundAttachmentFromUrl).not.toHaveBeenCalled();
-  });
-
-  it("stages absolute workspace media paths so the PR scenario now works", async () => {
-    const absolutePath = "/Users/peter/.openclaw/workspace/exports/images/chart.png";
-    const normalize = createReplyMediaPathNormalizer({
-      cfg: { agents: { defaults: { mediaMaxMb: 8 } } },
-      sessionKey: "session-key",
-      workspaceDir: "/Users/peter/.openclaw/workspace",
-    });
-
-    const result = await normalize({
-      mediaUrls: [absolutePath],
-    });
-
-    expect(result).toMatchObject({
-      mediaUrl: "/tmp/outbound-media/chart.png",
-      mediaUrls: ["/tmp/outbound-media/chart.png"],
-    });
-    expect(resolveOutboundAttachmentFromUrl).toHaveBeenCalledWith(
-      absolutePath,
-      8 * 1024 * 1024,
-      expect.any(Object),
-    );
-  });
-
-  it("prefers channel account media limits when staging reply attachments", async () => {
-    const absolutePath = "/Users/peter/.openclaw/workspace/exports/images/chart.png";
-    const normalize = createReplyMediaPathNormalizer({
-      cfg: {
-        channels: {
-          whatsapp: {
-            mediaMaxMb: 50,
-            accounts: {
-              work: {
-                mediaMaxMb: 64,
-              },
-            },
-          },
-        },
-        agents: { defaults: { mediaMaxMb: 8 } },
-      },
-      sessionKey: undefined,
-      workspaceDir: "/Users/peter/.openclaw/workspace",
+it("threads requester context into shared outbound media access", async () => {
+  const requester = {
+    cfg: {},
+    sessionKey: undefined,
+    workspaceDir: "/tmp/agent-workspace",
+    messageProvider: "whatsapp",
+    accountId: "source-account",
+    requesterOrigin: {
+      sessionKey: "agent:main:main",
       messageProvider: "whatsapp",
-      accountId: "work",
-    });
-
-    await normalize({
-      mediaUrls: [absolutePath],
-    });
-
-    expect(resolveOutboundAttachmentFromUrl).toHaveBeenCalledWith(
-      absolutePath,
-      64 * 1024 * 1024,
-      expect.any(Object),
-    );
-  });
-
-  it("drops workspace-relative media paths that escape the agent workspace", async () => {
-    const normalize = createReplyMediaPathNormalizer({
-      cfg: {},
-      sessionKey: "session-key",
-      workspaceDir: "/tmp/agent-workspace",
-    });
-
-    const result = await normalize({
-      mediaUrls: ["../../etc/passwd"],
-    });
-
-    expect(result).toMatchObject({
-      mediaUrl: undefined,
-      mediaUrls: undefined,
-    });
-    expect(resolveOutboundAttachmentFromUrl).not.toHaveBeenCalled();
-  });
-
-  it("drops sandbox-relative media paths that escape both sandbox and workspace", async () => {
-    ensureSandboxWorkspaceForSession.mockResolvedValue({
-      workspaceDir: "/tmp/sandboxes/session-1",
-      containerWorkdir: "/workspace",
-    });
-    const normalize = createReplyMediaPathNormalizer({
-      cfg: {},
-      sessionKey: "session-key",
-      workspaceDir: "/tmp/agent-workspace",
-    });
-
-    const result = await normalize({
-      mediaUrls: ["../../etc/passwd"],
-    });
-
-    expect(result).toMatchObject({
-      mediaUrl: undefined,
-      mediaUrls: undefined,
-    });
-    expect(resolveOutboundAttachmentFromUrl).not.toHaveBeenCalled();
-  });
-
-  it("keeps managed generated media under the shared media root", async () => {
-    vi.stubEnv("OPENCLAW_STATE_DIR", "/Users/peter/.openclaw");
-    const normalize = createReplyMediaPathNormalizer({
-      cfg: {},
-      sessionKey: "session-key",
-      workspaceDir: "/tmp/agent-workspace",
-    });
-
-    const result = await normalize({
-      mediaUrls: ["/Users/peter/.openclaw/media/tool-image-generation/generated.png"],
-    });
-
-    expect(result).toMatchObject({
-      mediaUrl: "/Users/peter/.openclaw/media/tool-image-generation/generated.png",
-      mediaUrls: ["/Users/peter/.openclaw/media/tool-image-generation/generated.png"],
-    });
-    expect(resolveOutboundAttachmentFromUrl).not.toHaveBeenCalled();
-  });
-
-  it("keeps managed outbound media under the shared media root with sandbox mapping", async () => {
-    ensureSandboxWorkspaceForSession.mockResolvedValue({
-      workspaceDir: "/tmp/sandboxes/session-1",
-      containerWorkdir: "/workspace",
-    });
-    vi.stubEnv("OPENCLAW_STATE_DIR", "/Users/peter/.openclaw");
-    const normalize = createReplyMediaPathNormalizer({
-      cfg: {},
-      sessionKey: "session-key",
-      workspaceDir: "/tmp/agent-workspace",
-    });
-
-    const result = await normalize({
-      mediaUrls: ["/Users/peter/.openclaw/media/outbound/generated.png"],
-    });
-
-    expect(result).toMatchObject({
-      mediaUrl: "/Users/peter/.openclaw/media/outbound/generated.png",
-      mediaUrls: ["/Users/peter/.openclaw/media/outbound/generated.png"],
-    });
-    expect(resolveOutboundAttachmentFromUrl).not.toHaveBeenCalled();
-  });
-
-  it("drops managed outbound media symlinks escaping the shared media root without sandbox mapping", async () => {
-    if (process.platform === "win32") {
-      return;
-    }
-    const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-reply-media-state-"));
-    const outsideDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-reply-media-outside-"));
-    const outsideFile = path.join(outsideDir, "secret.png");
-    const symlinkPath = path.join(stateDir, "media", "outbound", "linked-secret.png");
-    try {
-      await fs.mkdir(path.dirname(symlinkPath), { recursive: true });
-      await fs.writeFile(outsideFile, "secret", "utf8");
-      await fs.symlink(outsideFile, symlinkPath);
-      vi.stubEnv("OPENCLAW_STATE_DIR", stateDir);
-      const normalize = createReplyMediaPathNormalizer({
-        cfg: {},
-        sessionKey: "session-key",
-        workspaceDir: "/tmp/agent-workspace",
-      });
-
-      const result = await normalize({
-        mediaUrls: [symlinkPath],
-      });
-
-      expect(result).toMatchObject({
-        mediaUrl: undefined,
-        mediaUrls: undefined,
-      });
-      expect(resolveOutboundAttachmentFromUrl).not.toHaveBeenCalled();
-    } finally {
-      await fs.rm(symlinkPath, { force: true });
-      await fs.rm(outsideDir, { recursive: true, force: true });
-      await fs.rm(stateDir, { recursive: true, force: true });
-    }
-  });
-
-  it("drops host-local media when shared outbound attachment policy rejects it", async () => {
-    resolveOutboundAttachmentFromUrl.mockRejectedValueOnce(
-      new Error("Local media path is not under an allowed directory"),
-    );
-    const normalize = createReplyMediaPathNormalizer({
-      cfg: {},
-      sessionKey: "session-key",
-      workspaceDir: "/tmp/agent-workspace",
-    });
-
-    const result = await normalize({
-      mediaUrls: ["/Users/peter/secrets/photo.png"],
-    });
-
-    expect(result).toMatchObject({
-      mediaUrl: undefined,
-      mediaUrls: undefined,
-    });
-  });
-
-  it("keeps reply text and appends a warning when all reply media is dropped", async () => {
-    resolveOutboundAttachmentFromUrl.mockRejectedValueOnce(new Error("file not found"));
-    const normalize = createReplyMediaPathNormalizer({
-      cfg: {},
-      sessionKey: "session-key",
-      workspaceDir: "/tmp/agent-workspace",
-    });
-
-    const result = await normalize({
-      text: "WA_MEDIA_DM_07",
-      mediaUrls: ["./out/missing.png"],
-    });
-
-    expect(result).toMatchObject({
-      text: "WA_MEDIA_DM_07\n⚠️ Media failed.",
-      mediaUrl: undefined,
-      mediaUrls: undefined,
-    });
-  });
-
-  it("returns a warning-only text reply when media-only output is dropped upstream", async () => {
-    resolveOutboundAttachmentFromUrl.mockRejectedValueOnce(new Error("file not found"));
-    const normalize = createReplyMediaPathNormalizer({
-      cfg: {},
-      sessionKey: "session-key",
-      workspaceDir: "/tmp/agent-workspace",
-    });
-
-    const result = await normalize({
-      mediaUrls: ["./out/missing.png"],
-    });
-
-    expect(result).toMatchObject({
-      text: "⚠️ Media failed.",
-      mediaUrl: undefined,
-      mediaUrls: undefined,
-    });
-  });
-
-  it("threads requester context into shared outbound media access", async () => {
-    const normalize = createReplyMediaPathNormalizer({
-      cfg: {},
-      sessionKey: undefined,
-      workspaceDir: "/tmp/agent-workspace",
-      messageProvider: "whatsapp",
-      accountId: "source-account",
+      chatType: "group" as const,
       groupId: "ops",
-      groupChannel: "whatsapp",
-      groupSpace: "team",
-      requesterSenderId: "sender-1",
-      requesterSenderName: "Sender Name",
-      requesterSenderUsername: "sender-user",
-      requesterSenderE164: "+15551234567",
-    });
-
-    await normalize({
-      mediaUrls: ["./out/photo.png"],
-    });
-
-    expect(resolveAgentScopedOutboundMediaAccess).toHaveBeenCalledWith({
-      cfg: {},
-      agentId: undefined,
-      workspaceDir: "/tmp/agent-workspace",
-      mediaSources: [path.join("/tmp/agent-workspace", "out", "photo.png")],
-      sessionKey: undefined,
-      messageProvider: "whatsapp",
-      accountId: "source-account",
-      requesterSenderId: "sender-1",
-      requesterSenderName: "Sender Name",
-      requesterSenderUsername: "sender-user",
-      requesterSenderE164: "+15551234567",
-      groupId: "ops",
-      groupChannel: "whatsapp",
-      groupSpace: "team",
-    });
+    },
+    requesterSenderId: "sender-1",
+    requesterSenderName: "Sender Name",
+    requesterSenderUsername: "sender-user",
+    requesterSenderE164: "+15551234567",
+  };
+  const expectedRequest = structuredClone({
+    ...requester,
+    agentId: undefined,
+    mediaSources: [path.join("/tmp/agent-workspace", "out", "photo.png")],
   });
+  await createReplyMediaPathNormalizer(requester)({ mediaUrls: ["./out/photo.png"] });
+  expect(resolveAgentScopedHostOutboundMediaAccess).toHaveBeenCalledExactlyOnceWith(
+    expectedRequest,
+  );
+});
 
-  it("passes absolute local media sources into shared outbound media access", async () => {
-    const absolutePath = "/Users/peter/Pictures/chart.png";
-    const normalize = createReplyMediaPathNormalizer({
-      cfg: { tools: { fs: { workspaceOnly: false } } },
-      sessionKey: "session-key",
-      workspaceDir: "/tmp/agent-workspace",
-    });
+it("maps a Markdown file link through the sandbox reader without trusting the file URL", async () => {
+  ensureSandboxWorkspaceForSession.mockResolvedValue(sandboxWorkspace);
+  const result = await createTestReplyMediaNormalizer()(
+    parseReplyDirectives("[Download ZIP](file:///workspace/output/final.zip)"),
+  );
+  expectOutboundAttachmentCall(0, path.join(sandboxWorkspace.workspaceDir, "output/final.zip"));
+  expect(result.mediaUrl).toBeDefined();
+  expect(result.text).not.toContain("file://");
+});
 
-    await normalize({
-      mediaUrls: [absolutePath],
-    });
+it("does not promote a Markdown file link outside the sandbox into a host read", async () => {
+  ensureSandboxWorkspaceForSession.mockResolvedValue(sandboxWorkspace);
+  const result = await createTestReplyMediaNormalizer()(
+    parseReplyDirectives("[Download ZIP](file:///private/other-session/final.zip)"),
+  );
+  expectNoMedia(result);
+  expect(resolveOutboundAttachmentFromUrl).not.toHaveBeenCalled();
+});
 
-    expect(resolveAgentScopedOutboundMediaAccess).toHaveBeenCalledWith({
-      cfg: { tools: { fs: { workspaceOnly: false } } },
-      agentId: expect.any(String),
-      workspaceDir: "/tmp/agent-workspace",
-      mediaSources: [absolutePath],
-      sessionKey: "session-key",
-      messageProvider: undefined,
-      accountId: undefined,
-      requesterSenderId: undefined,
-      requesterSenderName: undefined,
-      requesterSenderUsername: undefined,
-      requesterSenderE164: undefined,
-      groupId: undefined,
-      groupChannel: undefined,
-      groupSpace: undefined,
-    });
+it("delivers a sandbox: path link from an auto-parsed reply through the sandbox reader", async () => {
+  ensureSandboxWorkspaceForSession.mockResolvedValue(sandboxWorkspace);
+  const { payload } = normalizeReplyPayloadDirectives({
+    payload: { text: "[orders.csv](sandbox:/workspace/output/orders.csv)" },
+    parseMode: "auto",
   });
+  const result = await createTestReplyMediaNormalizer()(payload);
+  expectOutboundAttachmentCall(0, path.join(sandboxWorkspace.workspaceDir, "output/orders.csv"));
+  expect(result.text ?? "").not.toContain("sandbox:");
 });

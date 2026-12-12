@@ -7,7 +7,7 @@ export function resolveMSTeamsRouteSessionKey(params: {
   replyToId?: string;
 }): string {
   const channelThreadId = params.isChannel
-    ? (params.conversationMessageId ?? params.replyToId ?? undefined)
+    ? (params.conversationMessageId ?? params.replyToId)
     : undefined;
   return resolveThreadSessionKeys({
     baseSessionKey: params.baseSessionKey,

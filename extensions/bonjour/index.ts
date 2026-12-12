@@ -1,20 +1,4 @@
 import { definePluginEntry } from "openclaw/plugin-sdk/plugin-entry";
-import {
-  registerUncaughtExceptionHandler,
-  registerUnhandledRejectionHandler,
-} from "openclaw/plugin-sdk/runtime";
-import { startGatewayBonjourAdvertiser } from "./src/advertiser.js";
-
-function formatBonjourInstanceName(displayName: string) {
-  const trimmed = displayName.trim();
-  if (!trimmed) {
-    return "OpenClaw";
-  }
-  if (/openclaw/i.test(trimmed)) {
-    return trimmed;
-  }
-  return `${trimmed} (OpenClaw)`;
-}
 
 export default definePluginEntry({
   id: "bonjour",
@@ -24,25 +8,26 @@ export default definePluginEntry({
     api.registerGatewayDiscoveryService({
       id: "bonjour",
       advertise: async (ctx) => {
-        const advertiser = await startGatewayBonjourAdvertiser(
+        const { startGatewayBonjourAdvertiser } = await import("./src/advertiser.js");
+        const displayName = ctx.machineDisplayName.trim();
+        return startGatewayBonjourAdvertiser(
           {
-            instanceName: formatBonjourInstanceName(ctx.machineDisplayName),
+            instanceName: !displayName
+              ? "OpenClaw"
+              : /openclaw/i.test(displayName)
+                ? displayName
+                : `${displayName} (OpenClaw)`,
             gatewayPort: ctx.gatewayPort,
             gatewayTlsEnabled: ctx.gatewayTlsEnabled,
             gatewayTlsFingerprintSha256: ctx.gatewayTlsFingerprintSha256,
-            canvasPort: ctx.canvasPort,
+            gatewayDirectReachable: ctx.gatewayDirectReachable,
             sshPort: ctx.sshPort,
             tailnetDns: ctx.tailnetDns,
             cliPath: ctx.cliPath,
             minimal: ctx.minimal,
           },
-          {
-            logger: api.logger,
-            registerUncaughtExceptionHandler,
-            registerUnhandledRejectionHandler,
-          },
+          api.logger,
         );
-        return { stop: advertiser.stop };
       },
     });
   },

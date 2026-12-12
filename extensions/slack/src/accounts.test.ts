@@ -1,291 +1,151 @@
-import type { OpenClawConfig } from "openclaw/plugin-sdk/config-types";
-import { describe, expect, it } from "vitest";
-import { resolveSlackAccount } from "./accounts.js";
+import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  listEnabledSlackAccounts,
+  listSlackAccountIds,
+  resolveDefaultSlackAccountId,
+  resolveSlackAccount,
+  resolveSlackAccountAllowFrom,
+  resolveSlackAccountDmPolicy,
+} from "./accounts.js";
+
+type SlackConfig = NonNullable<OpenClawConfig["channels"]>["slack"];
+const slackConfig = (slack: SlackConfig): OpenClawConfig => ({ channels: { slack } });
+const workCredentials = { botToken: "xoxb-work", appToken: "xapp-work" };
+const defaultCredentials = { botToken: "xoxb-default", appToken: "xapp-default" };
+const noCredentials = {
+  botToken: undefined,
+  botTokenSource: "none",
+  appToken: undefined,
+  appTokenSource: "none",
+};
+
+function resolveAccount(slack: Parameters<typeof slackConfig>[0], accountId = "default") {
+  return resolveSlackAccount({ cfg: slackConfig(slack), accountId });
+}
+
+afterEach(() => vi.unstubAllEnvs());
 
 describe("resolveSlackAccount allowFrom precedence", () => {
-  it("uses configured defaultAccount when accountId is omitted", () => {
-    const resolved = resolveSlackAccount({
-      cfg: {
-        channels: {
-          slack: {
-            defaultAccount: "work",
-            accounts: {
-              work: {
-                name: "Work",
-                botToken: "xoxb-work",
-                appToken: "xapp-work",
-              },
-            },
-          },
-        },
-      },
+  it("keeps the implicit default account when named accounts are added to top-level credentials", () => {
+    const cfg = slackConfig({
+      ...defaultCredentials,
+      accounts: { work: { enabled: false, ...workCredentials } },
     });
 
-    expect(resolved.accountId).toBe("work");
-    expect(resolved.name).toBe("Work");
-    expect(resolved.botToken).toBe("xoxb-work");
-    expect(resolved.appToken).toBe("xapp-work");
+    expect(listSlackAccountIds(cfg)).toEqual(["default", "work"]);
+    expect(resolveDefaultSlackAccountId(cfg)).toBe("default");
+    expect(listEnabledSlackAccounts(cfg).map((account) => account.accountId)).toEqual(["default"]);
   });
 
-  it("prefers accounts.default.allowFrom over top-level for default account", () => {
-    const resolved = resolveSlackAccount({
-      cfg: {
-        channels: {
-          slack: {
-            allowFrom: ["top"],
-            accounts: {
-              default: {
-                botToken: "xoxb-default",
-                appToken: "xapp-default",
-                allowFrom: ["default"],
-              },
+  it("merges canonical account streaming over top-level defaults field-by-field", () => {
+    const streaming = {
+      mode: "progress" as const,
+      nativeTransport: true,
+      preview: { toolProgress: true, commandText: "raw" as const },
+      progress: { label: "Shelling", commandText: "status" as const },
+      block: { enabled: true, coalesce: { minChars: 40, maxChars: 80, idleMs: 250 } },
+    };
+    const resolved = resolveAccount(
+      {
+        streaming,
+        accounts: {
+          work: {
+            ...workCredentials,
+            streaming: {
+              progress: { nativeTaskCards: true },
+              block: { coalesce: { idleMs: 500 } },
             },
           },
         },
       },
-      accountId: "default",
+      "work",
+    );
+
+    expect(resolved.config.streaming).toEqual({
+      ...streaming,
+      progress: { label: "Shelling", commandText: "status", nativeTaskCards: true },
+      block: { enabled: true, coalesce: { minChars: 40, maxChars: 80, idleMs: 500 } },
     });
-
-    expect(resolved.config.allowFrom).toEqual(["default"]);
-  });
-
-  it("falls back to top-level allowFrom for named account without override", () => {
-    const resolved = resolveSlackAccount({
-      cfg: {
-        channels: {
-          slack: {
-            allowFrom: ["top"],
-            accounts: {
-              work: { botToken: "xoxb-work", appToken: "xapp-work" },
-            },
-          },
-        },
-      },
-      accountId: "work",
-    });
-
-    expect(resolved.config.allowFrom).toEqual(["top"]);
   });
 
   it("does not inherit default account allowFrom for named account when top-level is absent", () => {
-    const resolved = resolveSlackAccount({
-      cfg: {
-        channels: {
-          slack: {
-            accounts: {
-              default: {
-                botToken: "xoxb-default",
-                appToken: "xapp-default",
-                allowFrom: ["default"],
-              },
-              work: { botToken: "xoxb-work", appToken: "xapp-work" },
-            },
+    const resolved = resolveAccount(
+      {
+        accounts: {
+          default: {
+            ...defaultCredentials,
+            allowFrom: ["default"],
           },
+          work: workCredentials,
         },
       },
-      accountId: "work",
-    });
+      "work",
+    );
 
     expect(resolved.config.allowFrom).toBeUndefined();
   });
 
-  it("falls back to top-level dm.allowFrom when allowFrom alias is unset", () => {
-    const resolved = resolveSlackAccount({
-      cfg: {
-        channels: {
-          slack: {
-            dm: { allowFrom: ["U123"] },
-            accounts: {
-              work: { botToken: "xoxb-work", appToken: "xapp-work" },
-            },
-          },
+  it("resolves mixed-case account keys for DM access settings", () => {
+    const cfg = slackConfig({
+      dmPolicy: "open",
+      allowFrom: ["root"],
+      accounts: {
+        Work: {
+          ...workCredentials,
+          dmPolicy: "allowlist",
+          allowFrom: ["U123"],
         },
       },
-      accountId: "work",
     });
 
-    expect(resolved.config.allowFrom).toBeUndefined();
-    expect(resolved.config.dm?.allowFrom).toEqual(["U123"]);
+    expect(resolveSlackAccountDmPolicy({ cfg, accountId: "work" })).toBe("allowlist");
+    expect(resolveSlackAccountAllowFrom({ cfg, accountId: "work" })).toEqual(["U123"]);
   });
 });
 
 describe("resolveSlackAccount active secret surfaces", () => {
   const secretRef = { source: "exec", provider: "default", id: "slack_token" } as const;
-  const cfgWithUnresolvedBotTokenRef = {
-    channels: {
-      slack: {
-        accounts: {
-          default: {
-            botToken: secretRef,
-            allowFrom: ["U999"],
-          },
+  it("does not read credentials for disabled accounts", () => {
+    const resolved = resolveAccount({
+      accounts: {
+        default: {
+          enabled: false,
+          botToken: secretRef,
+          appToken: secretRef,
+          userToken: secretRef,
+          allowFrom: ["U999"],
         },
       },
-    },
-  } as unknown as OpenClawConfig;
-
-  it("throws when an enabled account still has an unresolved active bot token SecretRef", () => {
-    expect(() =>
-      resolveSlackAccount({
-        cfg: cfgWithUnresolvedBotTokenRef,
-        accountId: "default",
-      }),
-    ).toThrowError(/channels\.slack\.accounts\.default\.botToken/);
-  });
-
-  it("does not read credentials for disabled accounts", () => {
-    const resolved = resolveSlackAccount({
-      cfg: {
-        channels: {
-          slack: {
-            accounts: {
-              default: {
-                enabled: false,
-                botToken: secretRef,
-                appToken: secretRef,
-                userToken: secretRef,
-                allowFrom: ["U999"],
-              },
-            },
-          },
-        },
-      } as unknown as OpenClawConfig,
-      accountId: "default",
     });
 
-    expect(resolved.botToken).toBeUndefined();
-    expect(resolved.botTokenSource).toBe("none");
-    expect(resolved.appToken).toBeUndefined();
-    expect(resolved.appTokenSource).toBe("none");
-    expect(resolved.userToken).toBeUndefined();
-    expect(resolved.userTokenSource).toBe("none");
-    expect(resolved.accountId).toBe("default");
-    expect(resolved.config.allowFrom).toEqual(["U999"]);
-  });
-
-  it("does not read socket-only app token for HTTP mode accounts", () => {
-    const resolved = resolveSlackAccount({
-      cfg: {
-        channels: {
-          slack: {
-            accounts: {
-              default: {
-                mode: "http",
-                botToken: "xoxb-resolved",
-                appToken: secretRef,
-                signingSecret: "signing-secret",
-              },
-            },
-          },
-        },
-      } as unknown as OpenClawConfig,
+    expect(resolved).toMatchObject({
+      ...noCredentials,
+      userToken: undefined,
+      userTokenSource: "none",
       accountId: "default",
+      config: { allowFrom: ["U999"] },
     });
-
-    expect(resolved.botToken).toBe("xoxb-resolved");
-    expect(resolved.botTokenSource).toBe("config");
-    expect(resolved.appToken).toBeUndefined();
-    expect(resolved.appTokenSource).toBe("none");
-  });
-
-  it("throws when a socket-mode account still has an unresolved active app token SecretRef", () => {
-    expect(() =>
-      resolveSlackAccount({
-        cfg: {
-          channels: {
-            slack: {
-              accounts: {
-                default: {
-                  mode: "socket",
-                  botToken: "xoxb-resolved",
-                  appToken: secretRef,
-                },
-              },
-            },
-          },
-        } as unknown as OpenClawConfig,
-        accountId: "default",
-      }),
-    ).toThrowError(/channels\.slack\.accounts\.default\.appToken/);
   });
 
   it("preserves env fallback when no active config token is set", () => {
-    const previousBotToken = process.env.SLACK_BOT_TOKEN;
-    const previousAppToken = process.env.SLACK_APP_TOKEN;
-    process.env.SLACK_BOT_TOKEN = "xoxb-env-only";
-    process.env.SLACK_APP_TOKEN = "xapp-env-only";
-    try {
-      // No SecretRef and no string token configured for the default account:
-      // env fallback must still fire so env-only deployments (relying solely
-      // on SLACK_BOT_TOKEN / SLACK_APP_TOKEN) keep working when callers like
-      // `channel.ts` invoke sendMessageSlack without an explicit override.
-      const resolved = resolveSlackAccount({
-        cfg: {
-          channels: {
-            slack: {
-              accounts: {
-                default: { allowFrom: ["U001"] },
-              },
-            },
-          },
-        },
-        accountId: "default",
-      });
+    vi.stubEnv("SLACK_BOT_TOKEN", "xoxb-env-only");
+    vi.stubEnv("SLACK_APP_TOKEN", "xapp-env-only");
+    const resolved = resolveAccount({ accounts: { default: { allowFrom: ["U001"] } } });
 
-      expect(resolved.botToken).toBe("xoxb-env-only");
-      expect(resolved.botTokenSource).toBe("env");
-      expect(resolved.appToken).toBe("xapp-env-only");
-      expect(resolved.appTokenSource).toBe("env");
-    } finally {
-      if (previousBotToken === undefined) {
-        delete process.env.SLACK_BOT_TOKEN;
-      } else {
-        process.env.SLACK_BOT_TOKEN = previousBotToken;
-      }
-      if (previousAppToken === undefined) {
-        delete process.env.SLACK_APP_TOKEN;
-      } else {
-        process.env.SLACK_APP_TOKEN = previousAppToken;
-      }
-    }
+    expect(resolved).toMatchObject({
+      botToken: "xoxb-env-only",
+      botTokenSource: "env",
+      appToken: "xapp-env-only",
+      appTokenSource: "env",
+    });
   });
 
   it("does not use env fallback for inactive credentials", () => {
-    const previousBotToken = process.env.SLACK_BOT_TOKEN;
-    const previousAppToken = process.env.SLACK_APP_TOKEN;
-    process.env.SLACK_BOT_TOKEN = "xoxb-env-bot";
-    process.env.SLACK_APP_TOKEN = "xapp-env-app";
-    try {
-      const resolved = resolveSlackAccount({
-        cfg: {
-          channels: {
-            slack: {
-              accounts: {
-                default: {
-                  enabled: false,
-                },
-              },
-            },
-          },
-        },
-        accountId: "default",
-      });
+    vi.stubEnv("SLACK_BOT_TOKEN", "xoxb-env-bot");
+    vi.stubEnv("SLACK_APP_TOKEN", "xapp-env-app");
+    const resolved = resolveAccount({ accounts: { default: { enabled: false } } });
 
-      expect(resolved.botToken).toBeUndefined();
-      expect(resolved.botTokenSource).toBe("none");
-      expect(resolved.appToken).toBeUndefined();
-      expect(resolved.appTokenSource).toBe("none");
-    } finally {
-      if (previousBotToken === undefined) {
-        delete process.env.SLACK_BOT_TOKEN;
-      } else {
-        process.env.SLACK_BOT_TOKEN = previousBotToken;
-      }
-      if (previousAppToken === undefined) {
-        delete process.env.SLACK_APP_TOKEN;
-      } else {
-        process.env.SLACK_APP_TOKEN = previousAppToken;
-      }
-    }
+    expect(resolved).toMatchObject(noCredentials);
   });
 });

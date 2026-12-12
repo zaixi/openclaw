@@ -1,20 +1,23 @@
-import {
-  listChannelCatalogEntries,
-  type PluginChannelCatalogEntry,
-} from "../../../../plugins/channel-catalog-registry.js";
-import {
-  loadBundledPluginPublicSurface,
-  loadBundledPluginPublicSurfaceSync,
-} from "../../../../test-utils/bundled-plugin-public-surface.js";
-import { listBundledChannelPluginIds as listCatalogBundledChannelPluginIds } from "../../bundled-ids.js";
+import { listBundledChannelPluginMetadata } from "../../../../plugins/bundled-channel-runtime.js";
+import { loadBundledPluginFacade } from "../../../../test-utils/bundled-plugin-public-surface.js";
 import type { ChannelId } from "../../channel-id.types.js";
-import type { ChannelPlugin } from "../../types.js";
+import type { AnyChannelPlugin as ChannelPlugin } from "../../types.plugin.js";
 
-type ChannelPluginApiModule = Record<string, unknown>;
-
-const channelPluginCache = new Map<ChannelId, ChannelPlugin | null>();
-const channelPluginPromiseCache = new Map<ChannelId, Promise<ChannelPlugin | null>>();
-let channelCatalogEntries: PluginChannelCatalogEntry[] | undefined;
+// Share in-flight and completed imports, including missing plugins; retry failed loads.
+function cachePluginLoader<T>(load: (id: ChannelId) => Promise<T | null>) {
+  const cache = new Map<ChannelId, Promise<T | null>>();
+  return async (id: ChannelId): Promise<T | undefined> => {
+    let loading = cache.get(id);
+    if (!loading) {
+      loading = load(id).catch((error: unknown) => {
+        cache.delete(id);
+        throw error;
+      });
+      cache.set(id, loading);
+    }
+    return (await loading) ?? undefined;
+  };
+}
 
 function isChannelPlugin(value: unknown): value is ChannelPlugin {
   return (
@@ -26,69 +29,61 @@ function isChannelPlugin(value: unknown): value is ChannelPlugin {
   );
 }
 
-export function listBundledChannelPluginIds(): readonly ChannelId[] {
-  return listCatalogBundledChannelPluginIds() as ChannelId[];
-}
-
-export function getBundledChannelCatalogEntry(
-  id: ChannelId,
-): PluginChannelCatalogEntry | undefined {
-  channelCatalogEntries ??= listChannelCatalogEntries({ origin: "bundled" });
-  return channelCatalogEntries.find((entry) => entry.pluginId === id || entry.channel.id === id);
-}
-
-export function getBundledChannelPlugin(id: ChannelId): ChannelPlugin | undefined {
-  if (channelPluginCache.has(id)) {
-    return channelPluginCache.get(id) ?? undefined;
-  }
-
-  const loaded = loadBundledPluginPublicSurfaceSync<ChannelPluginApiModule>({
-    pluginId: id,
-    artifactBasename: "channel-plugin-api.js",
-  });
-  const plugin = Object.values(loaded).find(isChannelPlugin) ?? null;
-  channelPluginCache.set(id, plugin);
-  return plugin ?? undefined;
-}
-
-export async function getBundledChannelPluginAsync(
-  id: ChannelId,
-): Promise<ChannelPlugin | undefined> {
-  if (channelPluginCache.has(id)) {
-    return channelPluginCache.get(id) ?? undefined;
-  }
-
-  const cachedPromise = channelPluginPromiseCache.get(id);
-  if (cachedPromise) {
-    return (await cachedPromise) ?? undefined;
-  }
-
-  const loading = loadBundledPluginPublicSurface<ChannelPluginApiModule>({
-    pluginId: id,
-    artifactBasename: "channel-plugin-api.js",
-  })
-    .then((loaded) => {
-      const plugin = Object.values(loaded).find(isChannelPlugin) ?? null;
-      channelPluginCache.set(id, plugin);
-      return plugin;
-    })
-    .finally(() => {
-      channelPluginPromiseCache.delete(id);
-    });
-  channelPluginPromiseCache.set(id, loading);
-  return (await loading) ?? undefined;
-}
-
-export function listBundledChannelPlugins(): readonly ChannelPlugin[] {
-  return listBundledChannelPluginIds().flatMap((id) => {
-    const plugin = getBundledChannelPlugin(id);
-    return plugin ? [plugin] : [];
-  });
-}
-
-export async function listBundledChannelPluginsAsync(): Promise<readonly ChannelPlugin[]> {
-  const plugins = await Promise.all(
-    listBundledChannelPluginIds().map((id) => getBundledChannelPluginAsync(id)),
+function isDirectoryPlugin(value: unknown): value is Pick<ChannelPlugin, "id" | "directory"> {
+  return (
+    Boolean(value) &&
+    typeof value === "object" &&
+    typeof (value as Partial<ChannelPlugin>).id === "string" &&
+    Boolean((value as Partial<ChannelPlugin>).directory)
   );
-  return plugins.filter((plugin): plugin is ChannelPlugin => Boolean(plugin));
 }
+
+export function listBundledChannelPluginIds(): readonly ChannelId[] {
+  return listBundledChannelPluginMetadata()
+    .filter((metadata) => (metadata.manifest.channels?.length ?? 0) > 0)
+    .map((metadata) => metadata.manifest.id)
+    .toSorted((left, right) => left.localeCompare(right));
+}
+
+// The canonical test facade resolves source surfaces, never external dist artifacts.
+export const getBundledChannelPluginAsync = cachePluginLoader(async (id) => {
+  const artifact = await loadBundledPluginFacade<Record<string, unknown>>({
+    pluginId: id,
+    artifactBasename: "channel-plugin-api.js",
+  });
+  return Object.values(artifact).find(isChannelPlugin) ?? null;
+});
+
+export const getBundledChannelDirectoryPluginAsync = cachePluginLoader(async (id) => {
+  const artifact = await optionalArtifact<Record<string, unknown>>(id, "directory-contract-api.js");
+  return (
+    (artifact && Object.values(artifact).find(isDirectoryPlugin)) ??
+    (await getBundledChannelPluginAsync(id)) ??
+    null
+  );
+});
+
+// Only absent optional surfaces are ignored; broken present surfaces must fail.
+async function optionalArtifact<T extends object>(
+  id: ChannelId,
+  artifactBasename: string,
+): Promise<T | null> {
+  return loadBundledPluginFacade<T>({ pluginId: id, artifactBasename }).catch((error: unknown) => {
+    if (
+      error instanceof Error &&
+      error.message === `Unable to resolve bundled plugin public surface ${id}/${artifactBasename}`
+    ) {
+      return null;
+    }
+    throw error;
+  });
+}
+
+export const getBundledChannelThreadBindingArtifactAsync = (id: ChannelId) =>
+  optionalArtifact<{ defaultTopLevelPlacement?: unknown }>(id, "thread-binding-api.js");
+export const getBundledChannelSessionKeyArtifactAsync = (id: ChannelId) =>
+  optionalArtifact<Record<string, unknown>>(id, "session-key-api.js");
+export const getBundledChannelMessageToolArtifactAsync = (id: ChannelId) =>
+  optionalArtifact<{ describeMessageTool?: unknown }>(id, "message-tool-api.js");
+export const getBundledChannelGatewayAuthArtifactAsync = (id: ChannelId) =>
+  optionalArtifact<{ resolveGatewayAuthBypassPaths?: unknown }>(id, "gateway-auth-api.js");

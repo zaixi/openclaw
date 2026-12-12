@@ -1,54 +1,71 @@
-import type { AgentMessage } from "@mariozechner/pi-agent-core";
-import { isGemma4ModelId } from "../shared/google-models.js";
+import { normalizeLowercaseStringOrEmpty } from "@openclaw/normalization-core/string-coerce";
+import type { AgentMessage } from "../agents/runtime/index.js";
+import { warnSessionPersistenceDeprecation } from "../agents/sessions/session-persistence-deprecation.js";
 import { sanitizeGoogleAssistantFirstOrdering } from "../shared/google-turn-ordering.js";
-import { normalizeLowercaseStringOrEmpty } from "../shared/string-coerce.js";
+import type { ProviderRuntimeModel } from "./provider-runtime-model.types.js";
 import type {
   ProviderReasoningOutputMode,
   ProviderReplayPolicy,
   ProviderReplayPolicyContext,
   ProviderReplaySessionState,
   ProviderSanitizeReplayHistoryContext,
+  ProviderSanitizeReplayHistoryContextV2,
 } from "./types.js";
 
+/** @deprecated Provider replay helper; prefer provider-local replay hooks. */
 export function buildOpenAICompatibleReplayPolicy(
   modelApi: string | null | undefined,
-  options: { sanitizeToolCallIds?: boolean; modelId?: string | null } = {},
+  options: {
+    sanitizeToolCallIds?: boolean;
+    duplicateToolCallIdStyle?: "openai";
+    modelId?: string | null;
+    dropReasoningFromHistory?: boolean;
+  } = {},
 ): ProviderReplayPolicy | undefined {
   if (
     modelApi !== "openai-completions" &&
     modelApi !== "openai-responses" &&
-    modelApi !== "openai-codex-responses" &&
+    modelApi !== "openai-chatgpt-responses" &&
     modelApi !== "azure-openai-responses"
   ) {
     return undefined;
   }
 
   const sanitizeToolCallIds = options.sanitizeToolCallIds ?? true;
+  const dropReasoningFromHistory = options.dropReasoningFromHistory ?? true;
+  const isResponsesFamily =
+    modelApi === "openai-responses" ||
+    modelApi === "openai-chatgpt-responses" ||
+    modelApi === "azure-openai-responses";
 
   return {
     ...(sanitizeToolCallIds
-      ? { sanitizeToolCallIds: true, toolCallIdMode: "strict" as const }
-      : {}),
-    ...(modelApi === "openai-completions"
       ? {
-          applyAssistantFirstOrderingFix: true,
-          validateGeminiTurns: true,
-          validateAnthropicTurns: true,
+          sanitizeToolCallIds: true,
+          toolCallIdMode: "strict" as const,
+          ...(options.duplicateToolCallIdStyle
+            ? { duplicateToolCallIdStyle: options.duplicateToolCallIdStyle }
+            : {}),
         }
-      : {
-          applyAssistantFirstOrderingFix: false,
-          validateGeminiTurns: false,
-          validateAnthropicTurns: false,
-        }),
-    ...(modelApi === "openai-completions" && isGemma4ModelId(options.modelId)
+      : {}),
+    ...(isResponsesFamily ? { allowSyntheticToolResults: true } : {}),
+    applyAssistantFirstOrderingFix: modelApi === "openai-completions",
+    validateGeminiTurns: modelApi === "openai-completions",
+    validateAnthropicTurns: modelApi === "openai-completions",
+    ...(modelApi === "openai-completions" && dropReasoningFromHistory
       ? { dropReasoningFromHistory: true }
       : {}),
   };
 }
 
+/** @deprecated Anthropic-family provider replay helper; prefer provider-local replay hooks. */
 export function buildStrictAnthropicReplayPolicy(
   options: {
     dropThinkingBlocks?: boolean;
+    /** @deprecated Ignored. Runtime context always stays in history. */
+    appendOnlyRuntimeContext?: boolean;
+    /** @deprecated Ignored. Transports choose prompt-update roles. */
+    inHistorySystemUpdates?: boolean;
     sanitizeToolCallIds?: boolean;
     preserveNativeAnthropicToolUseIds?: boolean;
   } = {},
@@ -69,70 +86,43 @@ export function buildStrictAnthropicReplayPolicy(
     repairToolUseResultPairing: true,
     validateAnthropicTurns: true,
     allowSyntheticToolResults: true,
+    supportsTurnInstructionReferences: true,
     ...(options.dropThinkingBlocks ? { dropThinkingBlocks: true } : {}),
   };
 }
 
-/**
- * Returns true for Claude models that preserve thinking blocks in context
- * natively (Opus 4.5+, Sonnet 4.5+, Haiku 4.5+). For these models, dropping
- * thinking blocks from prior turns breaks prompt cache prefix matching.
- *
- * See: https://platform.claude.com/docs/en/build-with-claude/extended-thinking#differences-in-thinking-across-model-versions
- */
-export function shouldPreserveThinkingBlocks(modelId?: string): boolean {
-  const id = normalizeLowercaseStringOrEmpty(modelId);
-  if (!id.includes("claude")) {
-    return false;
-  }
-
-  // Models that preserve thinking blocks natively (Claude 4.5+):
-  // - claude-opus-4-x (opus-4-5, opus-4-6, ...)
-  // - claude-sonnet-4-x (sonnet-4-5, sonnet-4-6, ...)
-  //   Note: "sonnet-4" is safe — legacy "claude-3-5-sonnet" does not contain "sonnet-4"
-  // - claude-haiku-4-x (haiku-4-5, ...)
-  // Models that require dropping thinking blocks:
-  // - claude-3-7-sonnet, claude-3-5-sonnet, and earlier
-  if (id.includes("opus-4") || id.includes("sonnet-4") || id.includes("haiku-4")) {
-    return true;
-  }
-
-  // Future-proofing: claude-5-x, claude-6-x etc. should also preserve
-  if (/claude-[5-9]/.test(id) || /claude-\d{2,}/.test(id)) {
-    return true;
-  }
-
-  return false;
+/** @deprecated Anthropic-family provider replay helper; prefer provider-local replay hooks. */
+export function buildAnthropicReplayPolicyForModel(
+  _modelId?: string,
+  _model?: Pick<ProviderRuntimeModel, "params">,
+  /** @deprecated Ignored. Transports choose prompt-update roles. */
+  _inHistorySystemUpdates = false,
+): ProviderReplayPolicy {
+  // Stored thinking replays as stored; the API strips what a model does not read.
+  return buildStrictAnthropicReplayPolicy();
 }
 
-export function buildAnthropicReplayPolicyForModel(modelId?: string): ProviderReplayPolicy {
-  const isClaude = normalizeLowercaseStringOrEmpty(modelId).includes("claude");
-  return buildStrictAnthropicReplayPolicy({
-    dropThinkingBlocks: isClaude && !shouldPreserveThinkingBlocks(modelId),
-  });
-}
-
-export function buildNativeAnthropicReplayPolicyForModel(modelId?: string): ProviderReplayPolicy {
-  const isClaude = normalizeLowercaseStringOrEmpty(modelId).includes("claude");
-  return buildStrictAnthropicReplayPolicy({
-    dropThinkingBlocks: isClaude && !shouldPreserveThinkingBlocks(modelId),
-    sanitizeToolCallIds: true,
+/** @deprecated Anthropic-family provider replay helper; prefer provider-local replay hooks. */
+export function buildNativeAnthropicReplayPolicyForModel(
+  modelId?: string,
+  model?: Pick<ProviderRuntimeModel, "params">,
+  /** @deprecated Ignored. Transports choose prompt-update roles. */
+  _inHistorySystemUpdates = false,
+): ProviderReplayPolicy {
+  return {
+    ...buildAnthropicReplayPolicyForModel(modelId, model),
     preserveNativeAnthropicToolUseIds: true,
-  });
+  };
 }
 
+/** @deprecated Provider replay helper; prefer provider-local replay hooks. */
 export function buildHybridAnthropicOrOpenAIReplayPolicy(
   ctx: ProviderReplayPolicyContext,
-  options: { anthropicModelDropThinkingBlocks?: boolean } = {},
+  // Public SDK option kept for third-party callers; Anthropic replay keeps stored thinking.
+  _options: { anthropicModelDropThinkingBlocks?: boolean } = {},
 ): ProviderReplayPolicy | undefined {
   if (ctx.modelApi === "anthropic-messages" || ctx.modelApi === "bedrock-converse-stream") {
-    const isClaude = normalizeLowercaseStringOrEmpty(ctx.modelId).includes("claude");
-    return buildStrictAnthropicReplayPolicy({
-      dropThinkingBlocks:
-        options.anthropicModelDropThinkingBlocks &&
-        isClaude &&
-        !shouldPreserveThinkingBlocks(ctx.modelId),
-    });
+    return buildStrictAnthropicReplayPolicy();
   }
 
   return buildOpenAICompatibleReplayPolicy(ctx.modelApi, { modelId: ctx.modelId });
@@ -152,8 +142,10 @@ function markGoogleTurnOrderingMarker(sessionState: ProviderReplaySessionState):
   });
 }
 
+/** @deprecated Google provider replay helper; prefer provider-local replay hooks. */
 export function buildGoogleGeminiReplayPolicy(): ProviderReplayPolicy {
   return {
+    preserveSignedThinkingBeforeCompaction: true,
     sanitizeMode: "full",
     sanitizeToolCallIds: true,
     toolCallIdMode: "strict",
@@ -169,6 +161,7 @@ export function buildGoogleGeminiReplayPolicy(): ProviderReplayPolicy {
   };
 }
 
+/** @deprecated Google provider replay helper; prefer provider-local replay hooks. */
 export function buildPassthroughGeminiSanitizingReplayPolicy(
   modelId?: string,
 ): ProviderReplayPolicy {
@@ -182,15 +175,22 @@ export function buildPassthroughGeminiSanitizingReplayPolicy(
           sanitizeThoughtSignatures: {
             allowBase64Only: true,
             includeCamelCase: true,
+            // Stored history must replay the encrypted reasoning the previous run sent.
+            keepEncryptedReasoningDetails: true,
           },
         }
       : {}),
   };
 }
 
+/** @deprecated Use sanitizeGoogleGeminiReplayHistoryAsync; final compatibility day: 2026-12-31. Removal in the first January 2027 stable release. */
 export function sanitizeGoogleGeminiReplayHistory(
   ctx: ProviderSanitizeReplayHistoryContext,
 ): AgentMessage[] {
+  warnSessionPersistenceDeprecation(
+    "sanitizeGoogleGeminiReplayHistory",
+    "sanitizeGoogleGeminiReplayHistoryAsync",
+  );
   const messages = sanitizeGoogleAssistantFirstOrdering(ctx.messages);
   if (
     messages !== ctx.messages &&
@@ -202,6 +202,24 @@ export function sanitizeGoogleGeminiReplayHistory(
   return messages;
 }
 
+/** Sanitize replay and await the worker commit before returning the rewritten history. */
+export async function sanitizeGoogleGeminiReplayHistoryAsync(
+  ctx: ProviderSanitizeReplayHistoryContextV2,
+): Promise<AgentMessage[]> {
+  const messages = sanitizeGoogleAssistantFirstOrdering(ctx.messages);
+  if (
+    messages !== ctx.messages &&
+    ctx.sessionState &&
+    !hasGoogleTurnOrderingMarker(ctx.sessionState)
+  ) {
+    await ctx.sessionState.appendCustomEntryAsync(GOOGLE_TURN_ORDERING_CUSTOM_TYPE, {
+      timestamp: Date.now(),
+    });
+  }
+  return messages;
+}
+
+/** @deprecated Provider replay helper; prefer provider-local replay hooks. */
 export function resolveTaggedReasoningOutputMode(): ProviderReasoningOutputMode {
   return "tagged";
 }

@@ -1,69 +1,34 @@
-import { jsonResult, readStringParam } from "openclaw/plugin-sdk/provider-web-search";
-import { getRuntimeConfigSnapshot } from "openclaw/plugin-sdk/runtime-config-snapshot";
-import { Type } from "typebox";
+import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
 import {
-  buildXaiCodeExecutionPayload,
-  requestXaiCodeExecution,
-  resolveXaiCodeExecutionMaxTurns,
-  resolveXaiCodeExecutionModel,
-} from "./src/code-execution-shared.js";
-import { isXaiToolEnabled, resolveXaiToolApiKey } from "./src/tool-auth-shared.js";
-
-type CodeExecutionConfig = {
-  enabled?: boolean;
-  model?: string;
-  maxTurns?: number;
-  timeoutSeconds?: number;
-};
-
-function readCodeExecutionConfigRecord(
-  config?: CodeExecutionConfig,
-): Record<string, unknown> | undefined {
-  return config && typeof config === "object" ? (config as Record<string, unknown>) : undefined;
-}
-
-function readPluginCodeExecutionConfig(cfg?: unknown): CodeExecutionConfig | undefined {
-  if (!cfg || typeof cfg !== "object") {
-    return undefined;
-  }
-  const entries = (cfg as Record<string, unknown>).plugins;
-  const pluginEntries =
-    entries && typeof entries === "object"
-      ? ((entries as Record<string, unknown>).entries as Record<string, unknown> | undefined)
-      : undefined;
-  if (!pluginEntries) {
-    return undefined;
-  }
-  const xaiEntry = pluginEntries.xai;
-  if (!xaiEntry || typeof xaiEntry !== "object") {
-    return undefined;
-  }
-  const config = (xaiEntry as Record<string, unknown>).config;
-  if (!config || typeof config !== "object") {
-    return undefined;
-  }
-  const codeExecution = (config as Record<string, unknown>).codeExecution;
-  if (!codeExecution || typeof codeExecution !== "object") {
-    return undefined;
-  }
-  return codeExecution as CodeExecutionConfig;
-}
-
-function resolveCodeExecutionEnabled(params: {
-  sourceConfig?: unknown;
-  runtimeConfig?: unknown;
-  config?: CodeExecutionConfig;
-}): boolean {
-  return isXaiToolEnabled({
-    enabled: readCodeExecutionConfigRecord(params.config)?.enabled as boolean | undefined,
-    runtimeConfig: params.runtimeConfig as never,
-    sourceConfig: params.sourceConfig as never,
-  });
-}
+  jsonResult,
+  readStringParam,
+  requireResponsesSearchTextAndCitations,
+} from "openclaw/plugin-sdk/provider-web-search";
+import { getRuntimeConfigSnapshot } from "openclaw/plugin-sdk/runtime-config-snapshot";
+import {
+  buildMissingCodeExecutionApiKeyPayload,
+  createCodeExecutionToolDefinition,
+} from "./code-execution-tool-shared.js";
+import { XAI_DEFAULT_MODEL_ID } from "./model-definitions.js";
+import {
+  readPluginCodeExecutionConfig,
+  resolveCodeExecutionEnabled,
+} from "./src/code-execution-config.js";
+import {
+  requestXaiResponsesTool,
+  resolveXaiToolDefaultReasoningEffort,
+  XAI_RESPONSES_ENDPOINT,
+} from "./src/responses-tool-shared.js";
+import { resolveXaiToolApiKeyWithAuth, type XaiToolAuthContext } from "./src/tool-auth-shared.js";
+import {
+  resolveNormalizedXaiToolModel,
+  resolvePositiveIntegerToolConfig,
+} from "./src/tool-config-shared.js";
 
 export function createCodeExecutionTool(options?: {
-  config?: unknown;
-  runtimeConfig?: Record<string, unknown> | null;
+  config?: OpenClawConfig;
+  runtimeConfig?: OpenClawConfig | null;
+  auth?: XaiToolAuthContext;
 }) {
   const runtimeConfig = options?.runtimeConfig ?? getRuntimeConfigSnapshot();
   const codeExecutionConfig =
@@ -74,64 +39,71 @@ export function createCodeExecutionTool(options?: {
       sourceConfig: options?.config,
       runtimeConfig: runtimeConfig ?? undefined,
       config: codeExecutionConfig,
+      auth: options?.auth,
     })
   ) {
     return null;
   }
 
-  return {
-    label: "Code Execution",
-    name: "code_execution",
-    description:
-      "Run sandboxed Python analysis with xAI. Use for calculations, tabulation, summaries, and chart-style analysis without local machine access.",
-    parameters: Type.Object({
-      task: Type.String({
-        description:
-          "The full analysis task for xAI's remote Python sandbox. Include any data to analyze directly in the task.",
-      }),
-    }),
-    execute: async (_toolCallId: string, args: Record<string, unknown>) => {
-      const apiKey = resolveXaiToolApiKey({
-        runtimeConfig: (runtimeConfig ?? undefined) as never,
-        sourceConfig: options?.config as never,
+  return createCodeExecutionToolDefinition(
+    async (_toolCallId: string, args: Record<string, unknown>) => {
+      const apiKey = await resolveXaiToolApiKeyWithAuth({
+        runtimeConfig: runtimeConfig ?? undefined,
+        sourceConfig: options?.config,
+        auth: options?.auth,
       });
       if (!apiKey) {
-        return jsonResult({
-          error: "missing_xai_api_key",
-          message:
-            "code_execution needs an xAI API key. Set XAI_API_KEY in the Gateway environment, or configure plugins.entries.xai.config.webSearch.apiKey.",
-          docs: "https://docs.openclaw.ai/tools/code-execution",
-        });
+        return jsonResult(buildMissingCodeExecutionApiKeyPayload());
       }
 
       const task = readStringParam(args, "task", { required: true });
-      const codeExecutionConfigRecord = readCodeExecutionConfigRecord(codeExecutionConfig);
-      const model = resolveXaiCodeExecutionModel(codeExecutionConfigRecord);
-      const maxTurns = resolveXaiCodeExecutionMaxTurns(codeExecutionConfigRecord);
-      const timeoutSeconds =
-        typeof codeExecutionConfigRecord?.timeoutSeconds === "number" &&
-        Number.isFinite(codeExecutionConfigRecord.timeoutSeconds)
-          ? codeExecutionConfigRecord.timeoutSeconds
-          : 30;
-      const startedAt = Date.now();
-      const result = await requestXaiCodeExecution({
-        apiKey,
-        model,
-        timeoutSeconds,
-        maxTurns,
-        task,
+      const model = resolveNormalizedXaiToolModel({
+        config: codeExecutionConfig,
+        defaultModel: XAI_DEFAULT_MODEL_ID,
       });
-      return jsonResult(
-        buildXaiCodeExecutionPayload({
-          task,
+      const maxTurns = resolvePositiveIntegerToolConfig(codeExecutionConfig, "maxTurns");
+      const startedAt = Date.now();
+      const result = await requestXaiResponsesTool(
+        {
+          apiKey,
           model,
-          tookMs: Date.now() - startedAt,
-          content: result.content,
-          citations: result.citations,
-          usedCodeExecution: result.usedCodeExecution,
-          outputTypes: result.outputTypes,
-        }),
+          timeoutSeconds: codeExecutionConfig?.timeoutSeconds,
+          maxTurns,
+          endpoint: XAI_RESPONSES_ENDPOINT,
+          inputText: task,
+          tools: [{ type: "code_interpreter" }],
+          reasoningEffort: resolveXaiToolDefaultReasoningEffort(model, "low"),
+          label: "xAI code execution",
+        },
+        (data) => {
+          const { content, citations } = requireResponsesSearchTextAndCitations(
+            data,
+            "xAI code execution failed",
+          );
+          const outputTypes = Array.isArray(data.output)
+            ? [
+                ...new Set(
+                  data.output
+                    .map((entry) => entry?.type)
+                    .filter((value): value is string => Boolean(value)),
+                ),
+              ]
+            : [];
+          return {
+            content,
+            citations,
+            usedCodeExecution: outputTypes.includes("code_interpreter_call"),
+            outputTypes,
+          };
+        },
       );
+      return jsonResult({
+        task,
+        provider: "xai",
+        model,
+        tookMs: Date.now() - startedAt,
+        ...result,
+      });
     },
-  };
+  );
 }

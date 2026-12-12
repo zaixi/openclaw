@@ -1,138 +1,143 @@
 ---
 name: clawsweeper
-description: Inspect ClawSweeper commit-review and issue/PR-sweeper reports for OpenClaw, including recent per-commit reports, finding summaries, GitHub Checks, Actions monitoring, manual backfills, and report links.
+description: "Inspect ClawSweeper reports, request reviews, diagnose queue or dispatch health, and identify retired commands."
 ---
 
 # ClawSweeper
 
-ClawSweeper lives at `~/Projects/clawsweeper`. Use this skill when Peter asks
-about ClawSweeper reports, commit-review checks, recent findings, historic
-backfills, or whether the sweeper/dispatch lane is healthy.
+Locate the [openclaw/clawsweeper](https://github.com/openclaw/clawsweeper) checkout.
 
 ## Start
 
-```bash
-cd ~/Projects/clawsweeper
-git status --short
-git pull --ff-only
-pnpm run build
-```
+Inspect `git status --short --branch` in the ClawSweeper checkout. For status or reports, read existing reports and bounded live APIs only. Do not pull, build or comment. Use `pnpm run audit` only for a requested full audit.
 
-Do not overwrite unrelated local edits. If the tree is dirty, inspect status
-and keep report-reading commands read-only unless Peter asked to commit.
+For authorized implementation or execution, update a clean task-owned checkout
+and build only when the selected command needs it. Preserve unrelated edits
+and other operators' active workflows.
+Read that checkout's `AGENTS.md` before execution.
 
-## Recent Commit Reports
+## One Bot, One App
 
-Canonical reports are flat:
+Use the `clawsweeper` GitHub App and current `CLAWSWEEPER_*` configuration.
+The source repository owns App setup and permissions. Do not change credentials,
+permissions, or execution gates for a status request.
+
+Review workers propose findings with stripped secret/token environments.
+Deterministic workflows own comments, labels, and guarded close proposals.
+A review result does not authorize a separate mutation.
+
+## Hosted Commit Reviews
+
+Hosted per-commit reports and commit Check Runs are retired. For the retained
+offline review of a committed branch, use `pnpm local-review -- --base main`.
+`$autoreview --mode commit --commit <sha>` remains a separate general-purpose
+review path.
+
+## Sweep Reports
+
+Canonical issue/PR report keys are:
 
 ```text
-records/<repo-slug>/commits/<40-char-sha>.md
+records/<repo-slug>/items/<number>.md
+records/<repo-slug>/closed/<number>.md
 ```
 
-Use the lister instead of browsing date folders:
+The Worker store owns current records. Verify freshness before relying on a
+local copy. Lead with counts, concrete findings, and report links.
 
-```bash
-pnpm commit-reports -- --since 6h
-pnpm commit-reports -- --since "24 hours ago" --findings
-pnpm commit-reports -- --since 7d --non-clean
-pnpm commit-reports -- --repo openclaw/openclaw --author steipete --since 7d
-pnpm commit-reports -- --since 24h --json
+PR reports include `reviewFindings` with priority, confidence, repository-relative
+file, and line range. Public comments show short findings and collapsed review
+details. Read the durable result rather than inferring coverage from labels.
+
+Reconciliation is a separate authorized mutation: bare `pnpm run reconcile`
+moves/deletes report and work-plan files. Inspect its dry-run only when that
+maintenance task is requested. Likewise, `apply-decisions` belongs to an
+explicitly authorized apply workflow, beginning with its dry-run.
+
+## Maintainer Mentions
+
+Prefer the supported mention commands:
+
+```text
+@clawsweeper review
+@clawsweeper re-review
+@clawsweeper explain
+@clawsweeper stop
+@clawsweeper help
 ```
 
-One report per commit. Reruns overwrite the same SHA-named file. Results:
-`nothing_found`, `findings`, `inconclusive`, `failed`, `skipped_non_code`.
+`review` and `re-review` request a fresh read-only issue/PR review.
+`explain` summarizes current status. Review commands can include read-only focus
+context. Arbitrary freeform questions and action requests do not start repair.
 
-## Monitor Actions
+Item authors can use `re-review` or `re-run` on their own open items.
+The router checks current comment identity and repository permissions.
+Repository membership alone does not establish command authority.
 
-Receiver lane in `openclaw/clawsweeper`:
+`stop` establishes the human-review hold before removing old repair-loop labels.
+Let that supported command own the transition. Do not remove protection labels
+manually to reproduce it.
+
+Start an authorized comment-routing task with its dry-run:
 
 ```bash
-gh run list --repo openclaw/clawsweeper --workflow "ClawSweeper Commit Review" \
+pnpm run repair:comment-router -- --repo openclaw/openclaw --lookback-minutes 180
+```
+
+Scheduled routing also defaults to dry-run unless `CLAWSWEEPER_COMMENT_ROUTER_EXECUTE=1`. Only authorized routing may use `--execute`. Never reset gates as cleanup.
+
+## Retired Commands And Protected State
+
+Repair, autofix, automerge, issue implementation, fix-ci, address-review, rebase,
+and approve commands are retired. `@clawsweeper status` is also retired.
+Use `@clawsweeper explain`. The removed repair job creation, validation, dispatch,
+and executor entrypoints are unavailable.
+
+For authorized code repairs and landing, follow the
+[maintainer workflow](../openclaw-pr-maintainer/SKILL.md).
+Do not treat a retired command or label as execution or merge authority.
+
+Existing `clawsweeper:autofix` and `clawsweeper:automerge` labels still protect
+items from automatic closure. Preserve those holds, active or unknown owners,
+leases, locks, receipts, and recovery evidence. Retirement alone authorizes no
+cleanup or adoption. Remaining `repair:` tooling supports reviews, publication,
+and maintenance. Its name does not restore repair execution.
+
+## Security Boundary
+
+Route vulnerability reports and sensitive disclosures through
+[OpenClaw security handling](../../../SECURITY.md).
+A review result or retired repair label does not waive security approval,
+source trust, required review, or native merge gates.
+
+## Monitoring
+
+Distinguish intake success from an active review using the
+[review-admission guidance](../../../docs/reference/pull-request-review-flow.md#clawsweeper).
+
+Receiver workflows:
+
+```bash
+gh run list --repo openclaw/clawsweeper --workflow sweep.yml \
   --limit 12 --json databaseId,displayTitle,event,status,conclusion,createdAt,updatedAt,url
-gh run list --repo openclaw/clawsweeper --workflow "ClawSweeper Commit Review" \
-  --status in_progress --limit 20 --json databaseId,displayTitle,event,status,createdAt,url
+gh run list --repo openclaw/clawsweeper --workflow repair-comment-router.yml \
+  --limit 12 --json databaseId,displayTitle,event,status,conclusion,createdAt,updatedAt,url
+gh run list --repo openclaw/clawsweeper --workflow github-activity.yml \
+  --limit 12 --json databaseId,displayTitle,event,status,conclusion,createdAt,updatedAt,url
 ```
 
-Target dispatcher in `openclaw/openclaw`:
+Target dispatcher:
 
 ```bash
 gh run list --repo openclaw/openclaw --workflow "ClawSweeper Dispatch" \
-  --event push --limit 8 --json databaseId,displayTitle,event,status,conclusion,headSha,url
-git ls-remote https://github.com/openclaw/openclaw.git refs/heads/main
+  --limit 8 --json databaseId,displayTitle,event,status,conclusion,headSha,url
 ```
 
-Check the target commit's published report check:
+## Reading Output
 
-```bash
-gh api "repos/openclaw/openclaw/commits/<sha>/check-runs?per_page=100" \
-  --jq '.check_runs[] | select(.name=="ClawSweeper Commit Review") | [.status,.conclusion,.details_url] | @tsv'
-```
+For findings or failures, summarize:
 
-## Manual Commit Rerun / Backfill
-
-Use the receiver workflow when Peter asks to rerun a specific commit report,
-review a specific commit, or backfill a historic range. Reruns overwrite the
-same canonical report file:
-`records/<repo-slug>/commits/<40-char-sha>.md`.
-
-Single-commit rerun:
-
-```bash
-gh workflow run commit-review.yml --repo openclaw/clawsweeper \
-  -f target_repo=openclaw/openclaw \
-  -f commit_sha=<sha> \
-  -f before_sha=<parent-sha> \
-  -f create_checks=false \
-  -f enabled=true
-```
-
-Historic range backfill:
-
-```bash
-gh workflow run commit-review.yml --repo openclaw/clawsweeper \
-  -f target_repo=openclaw/openclaw \
-  -f commit_sha=<end-sha> \
-  -f before_sha=<start-sha> \
-  -f create_checks=false \
-  -f enabled=true
-```
-
-Use `create_checks=true` only when Peter explicitly wants target commit check
-runs. Checks are opt-in; markdown reports are the primary surface.
-
-For a targeted rerun with extra instructions, add `additional_prompt`:
-
-```bash
--f additional_prompt="Review this commit with focus on <topic>."
-```
-
-After dispatch, monitor and then pull the regenerated report:
-
-```bash
-gh run list --repo openclaw/clawsweeper --workflow "ClawSweeper Commit Review" \
-  --limit 5 --json databaseId,displayTitle,status,conclusion,url
-gh run watch <run-id> --repo openclaw/clawsweeper --interval 30 --exit-status
-git pull --ff-only
-sed -n '1,180p' records/openclaw-openclaw/commits/<sha>.md
-```
-
-## Report Reading
-
-Lead with counts and useful findings:
-
-```bash
-pnpm commit-reports -- --since 24h
-pnpm commit-reports -- --since 24h --findings
-```
-
-If findings exist, open the markdown report and summarize:
-
-- SHA and author/co-authors
-- result, confidence, severity, check conclusion
-- concrete finding and affected file
-- whether the report includes tests/live checks
-- GitHub report URL:
-  `https://github.com/openclaw/clawsweeper/blob/main/<report-path>`
-
-Do not post GitHub comments from this lane. Commit Sweeper's public surfaces are
-markdown reports and the `ClawSweeper Commit Review` check.
+- target repo, item/PR, run, report key
+- result, confidence, severity, and exact blocker
+- affected files and validation results
+- actual mutation authority and next deterministic action.

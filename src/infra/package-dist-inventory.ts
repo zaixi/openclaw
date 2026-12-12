@@ -1,117 +1,224 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { isLocalBuildMetadataDistPath } from "../../scripts/lib/local-build-metadata-paths.mjs";
+import { sortUniqueStrings } from "@openclaw/normalization-core/string-normalization";
+import pLimit, { type LimitFunction } from "p-limit";
+import { isLocalBuildMetadataDistPath } from "../../scripts/lib/local-build-metadata-paths.mts";
+import {
+  PACKAGE_DIST_CONTENT_INVENTORY_RELATIVE_PATH,
+  PACKAGE_DIST_INVENTORY_RELATIVE_PATH,
+  parsePackageDistContentInventory,
+  comparePackageDistContentInventory,
+  createPackageDistContentInventoryEntry,
+  type PackageDistContentInventoryEntry,
+} from "../../scripts/lib/package-dist-inventory-contract.mts";
+import { escapeRegExp } from "../shared/regexp.js";
+import { sha256File } from "./directory-durability.js";
+import { isMissingPathError } from "./errno.js";
+import { root as openFsRoot } from "./fs-safe.js";
+import { readJsonIfExists } from "./json-files.js";
+export {
+  PACKAGE_DIST_CONTENT_INVENTORY_RELATIVE_PATH,
+  PACKAGE_DIST_INVENTORY_RELATIVE_PATH,
+  type PackageDistContentInventoryEntry,
+} from "../../scripts/lib/package-dist-inventory-contract.mts";
 
-export { LOCAL_BUILD_METADATA_DIST_PATHS } from "../../scripts/lib/local-build-metadata-paths.mjs";
-
-export const PACKAGE_DIST_INVENTORY_RELATIVE_PATH = "dist/postinstall-inventory.json";
+const PACKAGE_DIST_INVENTORY_SCAN_CONCURRENCY = 32;
 const LEGACY_QA_CHANNEL_DIR = ["qa", "channel"].join("-");
 const LEGACY_QA_LAB_DIR = ["qa", "lab"].join("-");
-const OMITTED_QA_EXTENSION_PREFIXES = [
-  `dist/extensions/${LEGACY_QA_CHANNEL_DIR}/`,
-  `dist/extensions/${LEGACY_QA_LAB_DIR}/`,
-  "dist/extensions/qa-matrix/",
+// The build keeps source-shaped SDK declarations for local boundary projects,
+// but the npm package ships flat declarations and must not inventory the old tree.
+const OMITTED_DIST_PREFIXES = [
+  "dist/plugin-sdk/src/",
+  "dist/qa-runtime-",
+  ...[LEGACY_QA_CHANNEL_DIR, LEGACY_QA_LAB_DIR].flatMap((name) => [
+    `dist/plugin-sdk/extensions/${name}/`,
+    `dist/extensions/${name}/`,
+  ]),
 ];
-const OMITTED_PRIVATE_QA_PLUGIN_SDK_PREFIXES = [
-  `dist/plugin-sdk/extensions/${LEGACY_QA_CHANNEL_DIR}/`,
-  `dist/plugin-sdk/extensions/${LEGACY_QA_LAB_DIR}/`,
+const OMITTED_PLUGIN_SDK_TEST_NAMES = [
+  "agent-runtime-test-contracts",
+  "channel-contract-testing",
+  "channel-test-helpers",
+  "compiled-subprocess-testing",
+  "plugin-test-api",
+  "plugin-test-contracts",
+  "plugin-test-runtime",
+  "provider-http-test-mocks",
+  "provider-test-contracts",
+  "test-env",
+  "test-fixtures",
+  "test-live",
+  "test-live-auth",
+  "test-media-generation",
+  "test-media-understanding",
+  "test-node-mocks",
 ];
-const OMITTED_PRIVATE_QA_PLUGIN_SDK_FILES = new Set([
-  `dist/plugin-sdk/${LEGACY_QA_CHANNEL_DIR}.d.ts`,
-  `dist/plugin-sdk/${LEGACY_QA_CHANNEL_DIR}.js`,
-  `dist/plugin-sdk/${LEGACY_QA_CHANNEL_DIR}-protocol.d.ts`,
-  `dist/plugin-sdk/${LEGACY_QA_CHANNEL_DIR}-protocol.js`,
-  `dist/plugin-sdk/${LEGACY_QA_LAB_DIR}.d.ts`,
-  `dist/plugin-sdk/${LEGACY_QA_LAB_DIR}.js`,
-  "dist/plugin-sdk/qa-runtime.d.ts",
-  "dist/plugin-sdk/qa-runtime.js",
-  `dist/plugin-sdk/src/plugin-sdk/${LEGACY_QA_CHANNEL_DIR}.d.ts`,
-  `dist/plugin-sdk/src/plugin-sdk/${LEGACY_QA_CHANNEL_DIR}-protocol.d.ts`,
-  `dist/plugin-sdk/src/plugin-sdk/${LEGACY_QA_LAB_DIR}.d.ts`,
-  "dist/plugin-sdk/src/plugin-sdk/qa-runtime.d.ts",
-]);
-const OMITTED_PRIVATE_QA_DIST_PREFIXES = ["dist/qa-runtime-"];
+const sdkFiles = (names: string[]) =>
+  names.flatMap((name) => [`dist/plugin-sdk/${name}.d.ts`, `dist/plugin-sdk/${name}.js`]);
+const OMITTED_PLUGIN_SDK_TEST_FILES = new Set(sdkFiles(OMITTED_PLUGIN_SDK_TEST_NAMES));
+const OMITTED_PLUGIN_SDK_FILES = new Set(
+  sdkFiles([
+    ...OMITTED_PLUGIN_SDK_TEST_NAMES,
+    LEGACY_QA_CHANNEL_DIR,
+    `${LEGACY_QA_CHANNEL_DIR}-protocol`,
+    LEGACY_QA_LAB_DIR,
+    "qa-runtime",
+  ]),
+);
 const OMITTED_DIST_SUBTREE_PATTERNS = [
   /^dist\/extensions\/node_modules(?:\/|$)/u,
   /^dist\/extensions\/[^/]+\/node_modules(?:\/|$)/u,
-  /^dist\/extensions\/[^/]+\/\.openclaw-runtime-deps-[^/]+(?:\/|$)/u,
-  /^dist\/extensions\/qa-matrix(?:\/|$)/u,
+  /^dist\/plugin-sdk\/src(?:\/|$)/u,
   new RegExp(`^dist/plugin-sdk/extensions/${LEGACY_QA_CHANNEL_DIR}(?:/|$)`, "u"),
   new RegExp(`^dist/plugin-sdk/extensions/${LEGACY_QA_LAB_DIR}(?:/|$)`, "u"),
 ] as const;
-const INSTALL_STAGE_DEBRIS_DIR_PATTERN = /^\.openclaw-install-stage(?:-[^/]+)?$/iu;
+type PackageDistExclusionRules = {
+  includePackageExcludedFiles?: boolean;
+  files: ReadonlySet<string>;
+  prefixes: readonly string[];
+  patterns: readonly RegExp[];
+};
 
 function normalizeRelativePath(value: string): string {
   return value.replace(/\\/g, "/");
 }
+function isLegacyPluginDependencyDirPath(relativePath: string): boolean {
+  const parts = relativePath.split("/");
+  if (parts[0]?.toLowerCase() !== "dist" || parts[1]?.toLowerCase() !== "extensions") {
+    return false;
+  }
 
-function isInstallStageDirName(value: string): boolean {
-  return INSTALL_STAGE_DEBRIS_DIR_PATTERN.test(value);
+  return parts[2]?.toLowerCase() === "node_modules" || parts[3]?.toLowerCase() === "node_modules";
 }
 
-export function isBundledRuntimeDepsInstallStagePath(relativePath: string): boolean {
-  const parts = normalizeRelativePath(relativePath).split("/");
+function compilePackageFilesExclusionPattern(pattern: string): RegExp {
+  let source = "^";
+  for (let index = 0; index < pattern.length; index += 1) {
+    const char = pattern[index];
+    if (char === "*") {
+      if (pattern[index + 1] === "*") {
+        if (pattern[index + 2] === "/") {
+          source += "(?:[^/]+/)*";
+          index += 2;
+        } else {
+          source += ".*";
+          index += 1;
+        }
+      } else {
+        source += "[^/]*";
+      }
+      continue;
+    }
+    source += escapeRegExp(char ?? "");
+  }
+  source += "$";
+  return new RegExp(source, "u");
+}
+
+function collectPackageDistExclusionRules(rootPackageJson: unknown): PackageDistExclusionRules {
+  if (!rootPackageJson || typeof rootPackageJson !== "object") {
+    return { files: new Set(), prefixes: [], patterns: [] };
+  }
+  const files = (rootPackageJson as { files?: unknown }).files;
+  if (!Array.isArray(files)) {
+    return { files: new Set(), prefixes: [], patterns: [] };
+  }
+  const excludedFiles = new Set<string>();
+  const excludedPrefixes = new Set<string>();
+  const excludedPatterns: RegExp[] = [];
+  for (const entry of files) {
+    if (typeof entry !== "string") {
+      continue;
+    }
+    const normalized = normalizeRelativePath(entry);
+    const match = /^!dist\/extensions\/([^/]+)\/\*\*$/u.exec(normalized);
+    if (match?.[1]) {
+      // Preserve literal root and descendant exclusion alongside package-file glob rules.
+      excludedFiles.add(`dist/extensions/${match[1]}`);
+      excludedPrefixes.add(`dist/extensions/${match[1]}/`);
+    }
+    if (!normalized.startsWith("!dist/")) {
+      continue;
+    }
+    const excludedPath = normalized.slice(1);
+    if (excludedPath.endsWith("/**") && !excludedPath.slice(0, -3).includes("*")) {
+      excludedPrefixes.add(excludedPath.slice(0, -2));
+    } else if (excludedPath.includes("*")) {
+      excludedPatterns.push(compilePackageFilesExclusionPattern(excludedPath));
+    } else {
+      excludedFiles.add(excludedPath);
+    }
+  }
+  return {
+    files: excludedFiles,
+    prefixes: [...excludedPrefixes].toSorted((left, right) => left.localeCompare(right)),
+    patterns: excludedPatterns,
+  };
+}
+
+function isPackageFilesExcludedDistPath(
+  relativePath: string,
+  exclusions: PackageDistExclusionRules,
+): boolean {
   return (
-    parts.length >= 4 &&
-    parts[0]?.toLowerCase() === "dist" &&
-    parts[1]?.toLowerCase() === "extensions" &&
-    Boolean(parts[2]) &&
-    isInstallStageDirName(parts[3] ?? "")
+    exclusions.files.has(relativePath) ||
+    exclusions.prefixes.some((prefix) => relativePath.startsWith(prefix)) ||
+    exclusions.patterns.some((pattern) => pattern.test(relativePath))
   );
 }
 
-function isPackagedDistPath(relativePath: string): boolean {
+function isPackagedDistPath(relativePath: string, rules: PackageDistExclusionRules): boolean {
   if (!relativePath.startsWith("dist/")) {
     return false;
   }
-  if (relativePath === PACKAGE_DIST_INVENTORY_RELATIVE_PATH) {
-    return false;
+  if (rules.includePackageExcludedFiles) {
+    return (
+      relativePath !== PACKAGE_DIST_INVENTORY_RELATIVE_PATH &&
+      !isLegacyPluginDependencyDirPath(relativePath)
+    );
   }
-  if (isLocalBuildMetadataDistPath(relativePath)) {
-    return false;
-  }
-  if (relativePath.endsWith("/.openclaw-runtime-deps-stamp.json")) {
-    return false;
-  }
-  if (relativePath.endsWith(".map")) {
-    return false;
-  }
-  if (relativePath === "dist/plugin-sdk/.tsbuildinfo") {
-    return false;
-  }
-  if (
-    OMITTED_PRIVATE_QA_PLUGIN_SDK_PREFIXES.some((prefix) => relativePath.startsWith(prefix)) ||
-    OMITTED_PRIVATE_QA_PLUGIN_SDK_FILES.has(relativePath) ||
-    OMITTED_PRIVATE_QA_DIST_PREFIXES.some((prefix) => relativePath.startsWith(prefix))
-  ) {
-    return false;
-  }
-  if (OMITTED_QA_EXTENSION_PREFIXES.some((prefix) => relativePath.startsWith(prefix))) {
-    return false;
-  }
-  return true;
+  return !(
+    isPackageFilesExcludedDistPath(relativePath, rules) ||
+    isLegacyPluginDependencyDirPath(relativePath) ||
+    relativePath === PACKAGE_DIST_INVENTORY_RELATIVE_PATH ||
+    isLocalBuildMetadataDistPath(relativePath) ||
+    relativePath.endsWith(".map") ||
+    relativePath === "dist/plugin-sdk/.tsbuildinfo" ||
+    OMITTED_PLUGIN_SDK_FILES.has(relativePath) ||
+    OMITTED_DIST_PREFIXES.some((prefix) => relativePath.startsWith(prefix))
+  );
 }
 
-function isOmittedDistSubtree(relativePath: string): boolean {
+function isOmittedDistSubtree(relativePath: string, rules: PackageDistExclusionRules): boolean {
+  if (rules.includePackageExcludedFiles) {
+    return isLegacyPluginDependencyDirPath(relativePath);
+  }
   return (
-    isBundledRuntimeDepsInstallStagePath(relativePath) ||
+    // npm directory exclusions can select the root itself or its trailing-slash subtree.
+    isPackageFilesExcludedDistPath(relativePath, rules) ||
+    isPackageFilesExcludedDistPath(`${relativePath}/`, rules) ||
+    isLegacyPluginDependencyDirPath(relativePath) ||
+    OMITTED_PLUGIN_SDK_TEST_FILES.has(relativePath) ||
     OMITTED_DIST_SUBTREE_PATTERNS.some((pattern) => pattern.test(relativePath))
   );
 }
 
-async function collectRelativeFiles(rootDir: string, baseDir: string): Promise<string[]> {
+async function collectRelativeFiles(
+  rootDir: string,
+  baseDir: string,
+  rules: PackageDistExclusionRules,
+  fsLimit: LimitFunction,
+): Promise<string[]> {
   const rootRelativePath = normalizeRelativePath(path.relative(baseDir, rootDir));
-  if (rootRelativePath && isOmittedDistSubtree(rootRelativePath)) {
+  if (rootRelativePath && isOmittedDistSubtree(rootRelativePath, rules)) {
     return [];
   }
   try {
-    const rootStats = await fs.lstat(rootDir);
+    const rootStats = await fsLimit(() => fs.lstat(rootDir));
     if (!rootStats.isDirectory() || rootStats.isSymbolicLink()) {
-      throw new Error(
-        `Unsafe package dist path: ${normalizeRelativePath(path.relative(baseDir, rootDir))}`,
-      );
+      throw new Error(`Unsafe package dist path: ${rootRelativePath}`);
     }
-    const entries = await fs.readdir(rootDir, { withFileTypes: true });
+    const entries = await fsLimit(() => fs.readdir(rootDir, { withFileTypes: true }));
     const files = await Promise.all(
       entries.map(async (entry) => {
         const entryPath = path.join(rootDir, entry.name);
@@ -120,10 +227,13 @@ async function collectRelativeFiles(rootDir: string, baseDir: string): Promise<s
           throw new Error(`Unsafe package dist path: ${relativePath}`);
         }
         if (entry.isDirectory()) {
-          return await collectRelativeFiles(entryPath, baseDir);
+          return await collectRelativeFiles(entryPath, baseDir, rules, fsLimit);
         }
         if (entry.isFile()) {
-          return isPackagedDistPath(relativePath) ? [relativePath] : [];
+          return isPackagedDistPath(relativePath, rules) ? [relativePath] : [];
+        }
+        if (rules.includePackageExcludedFiles) {
+          throw new Error(`Unsupported local package entry: ${relativePath}`);
         }
         return [];
       }),
@@ -137,151 +247,148 @@ async function collectRelativeFiles(rootDir: string, baseDir: string): Promise<s
   }
 }
 
-export async function collectPackageDistInventory(packageRoot: string): Promise<string[]> {
-  return await collectRelativeFiles(path.join(packageRoot, "dist"), packageRoot);
-}
-
-export async function collectBundledRuntimeDepsStagingDebrisPaths(
+export async function collectPackageDistInventory(
   packageRoot: string,
+  options: {
+    packageManifest?: unknown;
+    includePackageExcludedFiles?: boolean;
+  } = {},
 ): Promise<string[]> {
-  const distDirs: string[] = [];
-  try {
-    const packageRootEntries = await fs.readdir(packageRoot, { withFileTypes: true });
-    for (const entry of packageRootEntries) {
-      if (entry.isDirectory() && entry.name.toLowerCase() === "dist") {
-        distDirs.push(path.join(packageRoot, entry.name));
-      }
-    }
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      return [];
-    }
-    throw error;
-  }
-
-  const debris: string[] = [];
-  for (const distDir of distDirs) {
-    let distEntries: import("node:fs").Dirent[];
-    try {
-      distEntries = await fs.readdir(distDir, { withFileTypes: true });
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-        continue;
-      }
-      throw error;
-    }
-
-    for (const distEntry of distEntries) {
-      if (!distEntry.isDirectory() || distEntry.name.toLowerCase() !== "extensions") {
-        continue;
-      }
-      const extensionsDir = path.join(distDir, distEntry.name);
-      let extensionEntries: import("node:fs").Dirent[];
-      try {
-        extensionEntries = await fs.readdir(extensionsDir, { withFileTypes: true });
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-          continue;
-        }
-        throw error;
-      }
-
-      for (const extensionEntry of extensionEntries) {
-        if (!extensionEntry.isDirectory()) {
-          continue;
-        }
-        const extensionPath = path.join(extensionsDir, extensionEntry.name);
-        let stagingEntries: import("node:fs").Dirent[];
-        try {
-          stagingEntries = await fs.readdir(extensionPath, { withFileTypes: true });
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-            continue;
-          }
-          throw error;
-        }
-        for (const stagingEntry of stagingEntries) {
-          if (!isInstallStageDirName(stagingEntry.name)) {
-            continue;
-          }
-          debris.push(
-            normalizeRelativePath(
-              path.relative(packageRoot, path.join(extensionPath, stagingEntry.name)),
-            ),
-          );
-        }
-      }
-    }
-  }
-  return debris.toSorted((left, right) => left.localeCompare(right));
-}
-
-export async function assertNoBundledRuntimeDepsStagingDebris(packageRoot: string): Promise<void> {
-  const debris = await collectBundledRuntimeDepsStagingDebrisPaths(packageRoot);
-  if (debris.length === 0) {
-    return;
-  }
-  throw new Error(
-    `unexpected bundled-runtime-deps install staging debris in package dist: ${debris.join(", ")}`,
-  );
-}
-
-export async function writePackageDistInventory(packageRoot: string): Promise<string[]> {
-  await assertNoBundledRuntimeDepsStagingDebris(packageRoot);
-  const inventory = [...new Set(await collectPackageDistInventory(packageRoot))].toSorted(
-    (left, right) => left.localeCompare(right),
-  );
-  const inventoryPath = path.join(packageRoot, PACKAGE_DIST_INVENTORY_RELATIVE_PATH);
-  await fs.mkdir(path.dirname(inventoryPath), { recursive: true });
-  await fs.writeFile(inventoryPath, `${JSON.stringify(inventory, null, 2)}\n`, "utf8");
-  return inventory;
-}
-
-export async function readPackageDistInventory(packageRoot: string): Promise<string[]> {
-  const inventoryPath = path.join(packageRoot, PACKAGE_DIST_INVENTORY_RELATIVE_PATH);
-  const raw = await fs.readFile(inventoryPath, "utf8");
-  const parsed = JSON.parse(raw) as unknown;
-  if (!Array.isArray(parsed) || parsed.some((entry) => typeof entry !== "string")) {
-    throw new Error(`Invalid package dist inventory at ${PACKAGE_DIST_INVENTORY_RELATIVE_PATH}`);
-  }
-  return [...new Set(parsed.map(normalizeRelativePath))].toSorted((left, right) =>
-    left.localeCompare(right),
-  );
+  const rules = options.includePackageExcludedFiles
+    ? { ...collectPackageDistExclusionRules({}), includePackageExcludedFiles: true }
+    : options.packageManifest === undefined
+      ? collectPackageDistExclusionRules(
+          await readJsonIfExists<unknown>(path.join(packageRoot, "package.json")),
+        )
+      : collectPackageDistExclusionRules(options.packageManifest);
+  const fsLimit = pLimit(PACKAGE_DIST_INVENTORY_SCAN_CONCURRENCY);
+  return await collectRelativeFiles(path.join(packageRoot, "dist"), packageRoot, rules, fsLimit);
 }
 
 export async function readPackageDistInventoryIfPresent(
   packageRoot: string,
 ): Promise<string[] | null> {
+  const parsed = await readPackageDistJsonIfExists<unknown>(
+    packageRoot,
+    PACKAGE_DIST_INVENTORY_RELATIVE_PATH,
+  );
+  if (parsed === undefined) {
+    return null;
+  }
+  if (!Array.isArray(parsed) || parsed.some((entry) => typeof entry !== "string")) {
+    throw new Error(`Invalid package dist inventory at ${PACKAGE_DIST_INVENTORY_RELATIVE_PATH}`);
+  }
+  return sortUniqueStrings(parsed.map(normalizeRelativePath));
+}
+
+async function openPackageDistFsRootIfPresent(
+  packageRoot: string,
+): Promise<Awaited<ReturnType<typeof openFsRoot>> | null> {
+  const packageFs = await openFsRoot(packageRoot, {
+    hardlinks: "allow",
+    symlinks: "reject",
+  });
+  let distStats;
   try {
-    return await readPackageDistInventory(packageRoot);
+    distStats = await fs.lstat(path.join(packageFs.rootReal, "dist"));
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+    if (isMissingPathError(error)) {
       return null;
+    }
+    throw error;
+  }
+  if (!distStats.isDirectory() || distStats.isSymbolicLink()) {
+    throw new Error("Unsafe package dist path: dist");
+  }
+  return packageFs;
+}
+
+async function readPackageDistJsonIfExists<T>(
+  packageRoot: string,
+  relativePath: string,
+): Promise<T | undefined> {
+  const packageFs = await openPackageDistFsRootIfPresent(packageRoot);
+  if (!packageFs) {
+    return undefined;
+  }
+  try {
+    return await packageFs.readJson<T>(relativePath, {
+      hardlinks: "allow",
+      maxBytes: 16 * 1024 * 1024,
+      symlinks: "reject",
+    });
+  } catch (error) {
+    if (isMissingPathError(error)) {
+      return undefined;
     }
     throw error;
   }
 }
 
-export async function collectPackageDistInventoryErrors(packageRoot: string): Promise<string[]> {
-  const expectedFiles = await readPackageDistInventoryIfPresent(packageRoot);
-  if (expectedFiles === null) {
-    return [`missing package dist inventory ${PACKAGE_DIST_INVENTORY_RELATIVE_PATH}`];
-  }
-
-  const actualFiles = await collectPackageDistInventory(packageRoot);
-  const expectedSet = new Set(expectedFiles);
-  const actualSet = new Set(actualFiles);
-  const errors: string[] = [];
-
-  for (const relativePath of expectedFiles) {
-    if (!actualSet.has(relativePath)) {
-      errors.push(`missing packaged dist file ${relativePath}`);
+export async function collectPackageDistContentInventory(
+  packageRoot: string,
+  inventory?: string[],
+): Promise<PackageDistContentInventoryEntry[]> {
+  const files = (inventory ?? (await collectPackageDistInventory(packageRoot))).filter(
+    (file) => file !== PACKAGE_DIST_CONTENT_INVENTORY_RELATIVE_PATH,
+  );
+  const packageFs = await openPackageDistFsRootIfPresent(packageRoot);
+  if (!packageFs) {
+    if (files.length === 0) {
+      return [];
     }
+    throw new Error("Unsafe package dist path: dist");
   }
-  for (const relativePath of actualFiles) {
-    if (!expectedSet.has(relativePath)) {
-      errors.push(`unexpected packaged dist file ${relativePath}`);
-    }
+  const fsLimit = pLimit(PACKAGE_DIST_INVENTORY_SCAN_CONCURRENCY);
+  const entries = await Promise.all(
+    files.map((relativePath) =>
+      fsLimit(async () => {
+        await using opened = await packageFs.open(relativePath, {
+          hardlinks: "allow",
+          symlinks: "reject",
+        });
+        return createPackageDistContentInventoryEntry(
+          relativePath,
+          await sha256File(opened.handle),
+          opened.stat.mode,
+        );
+      }),
+    ),
+  );
+  return entries.toSorted((left, right) => left.path.localeCompare(right.path));
+}
+
+export async function readPackageDistContentInventoryIfPresent(
+  packageRoot: string,
+): Promise<PackageDistContentInventoryEntry[] | null> {
+  const parsed = await readPackageDistJsonIfExists<unknown>(
+    packageRoot,
+    PACKAGE_DIST_CONTENT_INVENTORY_RELATIVE_PATH,
+  );
+  if (parsed !== undefined) {
+    return parsePackageDistContentInventory(parsed);
   }
-  return errors;
+  // The filename inventory advertises the capability. No release-version guesses.
+  const files = await readPackageDistInventoryIfPresent(packageRoot);
+  if (files?.includes(PACKAGE_DIST_CONTENT_INVENTORY_RELATIVE_PATH)) {
+    throw new Error(
+      `missing package dist content inventory ${PACKAGE_DIST_CONTENT_INVENTORY_RELATIVE_PATH}`,
+    );
+  }
+  return null;
+}
+
+export async function collectPackageDistContentInventoryErrors(
+  packageRoot: string,
+  warnings?: string[],
+): Promise<string[]> {
+  const expected = await readPackageDistContentInventoryIfPresent(packageRoot);
+  if (expected === null) {
+    return [];
+  }
+  return comparePackageDistContentInventory(
+    expected,
+    await collectPackageDistContentInventory(packageRoot),
+    warnings,
+  );
 }

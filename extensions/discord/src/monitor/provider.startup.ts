@@ -1,37 +1,44 @@
+import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
+import { isDangerousNameMatchingEnabled } from "openclaw/plugin-sdk/dangerous-name-runtime";
+import type { PluginServiceSchedulerV1 } from "openclaw/plugin-sdk/plugin-entry";
+import { danger } from "openclaw/plugin-sdk/runtime-env";
+import type { RuntimeEnv } from "openclaw/plugin-sdk/runtime-env";
+import { normalizeOptionalString } from "openclaw/plugin-sdk/string-coerce-runtime";
+import type { DiscordCommandDeployHashStore } from "../command-deploy-store.js";
 import {
   Client,
   ReadyListener,
-  type BaseCommand,
   type BaseMessageInteractiveComponent,
+  type DiscordCommand,
   type Modal,
-  type Plugin,
-} from "@buape/carbon";
-import type { GatewayPlugin } from "@buape/carbon/gateway";
-import { VoicePlugin } from "@buape/carbon/voice";
-import type { OpenClawConfig } from "openclaw/plugin-sdk/config-types";
-import { isDangerousNameMatchingEnabled } from "openclaw/plugin-sdk/dangerous-name-runtime";
-import { danger } from "openclaw/plugin-sdk/runtime-env";
-import type { RuntimeEnv } from "openclaw/plugin-sdk/runtime-env";
-import { normalizeOptionalString } from "openclaw/plugin-sdk/text-runtime";
-import { createDiscordRequestClient } from "../proxy-request-client.js";
+} from "../internal/discord.js";
+import { DISCORD_REST_TIMEOUT_MS } from "../internal/rest.js";
+import { VoicePlugin } from "../internal/voice.js";
+import { parseApplicationIdFromToken } from "../probe.js";
 import type { DiscordGuildEntryResolved } from "./allow-list.js";
 import { createDiscordAutoPresenceController } from "./auto-presence.js";
 import type { DiscordDmPolicy } from "./dm-command-auth.js";
-import type { MutableDiscordGateway } from "./gateway-handle.js";
 import {
   createDiscordGatewayPlugin,
   waitForDiscordGatewayPluginRegistration,
 } from "./gateway-plugin.js";
 import { createDiscordGatewaySupervisor } from "./gateway-supervisor.js";
+import { DiscordGuildJoinIntroductionListener } from "./listeners.guild-join.js";
 import {
   DiscordMessageListener,
+  DiscordPresenceGuildCreateListener,
+  DiscordPresenceGuildDeleteListener,
   DiscordInteractionListener,
   DiscordPresenceListener,
+  DiscordPresenceReadyListener,
   DiscordReactionListener,
   DiscordReactionRemoveListener,
+  DiscordThreadDeleteListener,
+  DiscordThreadReadyListener,
   DiscordThreadUpdateListener,
   registerDiscordListener,
 } from "./listeners.js";
+import type { DiscordLivePolicyReader } from "./live-policy.js";
 import { resolveDiscordPresenceUpdate } from "./presence.js";
 
 type DiscordAutoPresenceController = ReturnType<typeof createDiscordAutoPresenceController>;
@@ -39,136 +46,46 @@ type DiscordListenerConfig = {
   dangerouslyAllowNameMatching?: boolean;
   intents?: { presence?: boolean };
 };
-type CreateClientFn = (
-  options: ConstructorParameters<typeof Client>[0],
-  handlers: ConstructorParameters<typeof Client>[1],
-  plugins: ConstructorParameters<typeof Client>[2],
-) => Client;
-type CarbonEventQueueOptions = NonNullable<ConstructorParameters<typeof Client>[0]["eventQueue"]>;
-
-type ListenerCompatClient = Client & {
-  plugins?: Array<{ id: string; plugin: Plugin }>;
-  registerListener?: (listener: object) => object;
-  unregisterListener?: (listener: object) => boolean;
-};
-
-function withLegacyListenerCompat(client: Client): ListenerCompatClient {
-  const compatClient = client as ListenerCompatClient;
-  if (!compatClient.registerListener) {
-    compatClient.registerListener = (listener: object) => {
-      if (!compatClient.listeners.includes(listener as never)) {
-        compatClient.listeners.push(listener as never);
-      }
-      return listener;
-    };
-  }
-  if (!compatClient.unregisterListener) {
-    compatClient.unregisterListener = (listener: object) => {
-      const index = compatClient.listeners.indexOf(listener as never);
-      if (index < 0) {
-        return false;
-      }
-      compatClient.listeners.splice(index, 1);
-      return true;
-    };
-  }
-  return compatClient;
-}
-
-function registerLatePlugin(client: Client, plugin: Plugin) {
-  const compatClient = withLegacyListenerCompat(client);
-  void plugin.registerClient?.(compatClient);
-  void plugin.registerRoutes?.(compatClient);
-  if (!compatClient.plugins?.some((entry) => entry.id === plugin.id)) {
-    compatClient.plugins?.push({ id: plugin.id, plugin });
-  }
-}
-
-export function createDiscordStatusReadyListener(params: {
-  discordConfig: Parameters<typeof resolveDiscordPresenceUpdate>[0];
-  getAutoPresenceController: () => DiscordAutoPresenceController | null;
-}): ReadyListener {
-  return new (class DiscordStatusReadyListener extends ReadyListener {
-    async handle(_data: unknown, client: Client) {
-      const autoPresenceController = params.getAutoPresenceController();
-      if (autoPresenceController?.enabled) {
-        autoPresenceController.refresh();
-        return;
-      }
-
-      const gateway = client.getPlugin<GatewayPlugin>("gateway");
-      if (!gateway) {
-        return;
-      }
-
-      const presence = resolveDiscordPresenceUpdate(params.discordConfig);
-      if (!presence) {
-        return;
-      }
-
-      gateway.updatePresence(presence);
-    }
-  })();
-}
 
 export async function createDiscordMonitorClient(params: {
+  scheduler: PluginServiceSchedulerV1;
   accountId: string;
   applicationId: string;
   token: string;
-  proxyFetch?: typeof fetch;
-  commands: BaseCommand[];
+  restFetch?: typeof fetch;
+  commands: DiscordCommand[];
   components: BaseMessageInteractiveComponent[];
   modals: Modal[];
   voiceEnabled: boolean;
-  discordConfig: Parameters<typeof resolveDiscordPresenceUpdate>[0] & {
-    eventQueue?: Pick<
-      CarbonEventQueueOptions,
-      "listenerTimeout" | "maxQueueSize" | "maxConcurrency"
-    >;
-  };
+  discordConfig: Parameters<typeof resolveDiscordPresenceUpdate>[0];
   runtime: RuntimeEnv;
-  createClient: CreateClientFn;
-  createGatewayPlugin: typeof createDiscordGatewayPlugin;
-  createGatewaySupervisor: typeof createDiscordGatewaySupervisor;
-  createAutoPresenceController: typeof createDiscordAutoPresenceController;
+  commandDeployHashStore?: DiscordCommandDeployHashStore;
   isDisallowedIntentsError: (err: unknown) => boolean;
 }) {
   let autoPresenceController: DiscordAutoPresenceController | null = null;
-  const clientPlugins: Plugin[] = [
-    params.createGatewayPlugin({
-      discordConfig: params.discordConfig,
-      runtime: params.runtime,
-    }),
-  ];
-  if (params.voiceEnabled) {
-    clientPlugins.push(new VoicePlugin());
-  }
-  const voicePlugin = clientPlugins.find((plugin) => plugin.id === "voice");
-  const constructorPlugins = voicePlugin
-    ? clientPlugins.filter((plugin) => plugin !== voicePlugin)
-    : clientPlugins;
+  const gateway = createDiscordGatewayPlugin(params);
+  const voicePlugin = params.voiceEnabled ? new VoicePlugin() : undefined;
 
-  // Pass eventQueue config to Carbon so the gateway listener budget can be tuned.
-  // Default listenerTimeout is 120s (Carbon defaults to 30s, which is too short for some
-  // Discord normalization/enqueue work).
-  const eventQueueOpts = {
-    listenerTimeout: 120_000,
-    slowListenerThreshold: 30_000,
-    ...params.discordConfig.eventQueue,
-  } satisfies CarbonEventQueueOptions;
-  const readyListener = createDiscordStatusReadyListener({
-    discordConfig: params.discordConfig,
-    getAutoPresenceController: () => autoPresenceController,
-  });
-  const client = params.createClient(
+  const readyDiscordConfig = params.discordConfig;
+  const readyListener = new (class DiscordStatusReadyListener extends ReadyListener {
+    async handle(_data: unknown) {
+      if (autoPresenceController?.enabled) {
+        void autoPresenceController.refresh();
+        return;
+      }
+      gateway.updatePresence(resolveDiscordPresenceUpdate(readyDiscordConfig));
+    }
+  })();
+  const client = new Client(
     {
-      baseUrl: "http://localhost",
-      deploySecret: "a",
       clientId: params.applicationId,
-      publicKey: "a",
       token: params.token,
-      autoDeploy: false,
-      eventQueue: eventQueueOpts,
+      commandDeployHashStore: params.commandDeployHashStore,
+      requestOptions: {
+        timeout: DISCORD_REST_TIMEOUT_MS,
+        ...(params.restFetch ? { fetch: params.restFetch } : {}),
+      },
+      eventQueue: {},
     },
     {
       commands: params.commands,
@@ -176,67 +93,88 @@ export async function createDiscordMonitorClient(params: {
       components: params.components,
       modals: params.modals,
     },
-    constructorPlugins,
+    [gateway],
   );
   if (voicePlugin) {
-    registerLatePlugin(client, voicePlugin);
+    voicePlugin.registerClient(client);
+    client.plugins.push(voicePlugin);
   }
-  if (params.proxyFetch) {
-    client.rest = createDiscordRequestClient(params.token, {
-      fetch: params.proxyFetch,
+  let gatewaySupervisor: ReturnType<typeof createDiscordGatewaySupervisor> | undefined;
+  try {
+    await waitForDiscordGatewayPluginRegistration(gateway);
+    gatewaySupervisor = createDiscordGatewaySupervisor({
+      ...params,
+      gateway,
     });
-  }
-  const gateway = client.getPlugin<GatewayPlugin>("gateway") as MutableDiscordGateway | undefined;
-  await waitForDiscordGatewayPluginRegistration(gateway);
-  const gatewaySupervisor = params.createGatewaySupervisor({
-    gateway,
-    isDisallowedIntentsError: params.isDisallowedIntentsError,
-    runtime: params.runtime,
-  });
 
-  if (gateway) {
-    autoPresenceController = params.createAutoPresenceController({
-      accountId: params.accountId,
-      discordConfig: params.discordConfig,
+    autoPresenceController = createDiscordAutoPresenceController({
+      ...params,
       gateway,
       log: (message) => params.runtime.log?.(message),
     });
-    autoPresenceController.start();
-  }
+    void autoPresenceController.start();
 
-  return {
-    client,
-    gateway,
-    gatewaySupervisor,
-    autoPresenceController,
-    eventQueueOpts,
-  };
+    return {
+      client,
+      gateway,
+      gatewaySupervisor,
+      autoPresenceController,
+    };
+  } catch (err) {
+    try {
+      gateway.disconnect();
+    } catch (cleanupErr) {
+      params.runtime.error?.(
+        danger(
+          `discord: failed to disconnect gateway during startup cleanup: ${String(cleanupErr)}`,
+        ),
+      );
+    }
+    try {
+      gatewaySupervisor?.dispose();
+    } catch (cleanupErr) {
+      params.runtime.error?.(
+        danger(
+          `discord: failed to dispose supervisor during startup cleanup: ${String(cleanupErr)}`,
+        ),
+      );
+    }
+    throw err;
+  }
 }
 
 export async function fetchDiscordBotIdentity(params: {
   client: Pick<Client, "fetchUser">;
+  token?: string;
   runtime: RuntimeEnv;
-  logStartupPhase: (phase: string, details?: string) => void;
 }) {
-  params.logStartupPhase("fetch-bot-identity:start");
+  const parsedBotUserId = parseApplicationIdFromToken(params.token ?? "");
+  if (parsedBotUserId) {
+    return { botUserId: parsedBotUserId, botUserName: undefined };
+  }
+
+  let botUser: Awaited<ReturnType<typeof params.client.fetchUser>>;
   try {
-    const botUser = await params.client.fetchUser("@me");
-    const botUserId = botUser?.id;
-    const botUserName =
-      normalizeOptionalString(botUser?.username) ?? normalizeOptionalString(botUser?.globalName);
-    params.logStartupPhase(
-      "fetch-bot-identity:done",
-      `botUserId=${botUserId ?? "<missing>"} botUserName=${botUserName ?? "<missing>"}`,
-    );
-    return { botUserId, botUserName };
+    botUser = await params.client.fetchUser("@me");
   } catch (err) {
     params.runtime.error?.(danger(`discord: failed to fetch bot identity: ${String(err)}`));
-    params.logStartupPhase("fetch-bot-identity:error", String(err));
-    return { botUserId: undefined, botUserName: undefined };
+    throw new Error("Failed to resolve Discord bot identity", { cause: err });
   }
+
+  const botUserId = normalizeOptionalString(botUser?.id);
+  const botUserName =
+    normalizeOptionalString(botUser?.username) ?? normalizeOptionalString(botUser?.globalName);
+  if (!botUserId) {
+    const details = 'fetchUser("@me") returned no usable id';
+    params.runtime.error?.(danger(`discord: failed to fetch bot identity: ${details}`));
+    throw new Error("Failed to resolve Discord bot identity");
+  }
+
+  return { botUserId, botUserName };
 }
 
 export function registerDiscordMonitorListeners(params: {
+  readPolicy?: DiscordLivePolicyReader;
   cfg: OpenClawConfig;
   client: Pick<Client, "listeners">;
   accountId: string;
@@ -254,20 +192,32 @@ export function registerDiscordMonitorListeners(params: {
   messageHandler: ConstructorParameters<typeof DiscordMessageListener>[0];
   trackInboundEvent?: () => void;
 }) {
-  registerDiscordListener(
-    params.client.listeners,
+  const register = (...listeners: object[]) => {
+    for (const listener of listeners) {
+      registerDiscordListener(params.client.listeners, listener);
+    }
+  };
+  register(
     new DiscordInteractionListener(params.logger, params.trackInboundEvent),
-  );
-  registerDiscordListener(
-    params.client.listeners,
     new DiscordMessageListener(params.messageHandler, params.logger, params.trackInboundEvent),
   );
-
-  const reactionListenerOptions: ConstructorParameters<typeof DiscordReactionListener>[0] = {
+  const listenerOptions = {
+    readPolicy: params.readPolicy,
     cfg: params.cfg,
     accountId: params.accountId,
-    runtime: params.runtime,
     botUserId: params.botUserId,
+    guildEntries: params.guildEntries,
+    logger: params.logger,
+  };
+  const guildJoinListener = new DiscordGuildJoinIntroductionListener({
+    ...listenerOptions,
+    groupPolicy: params.groupPolicy,
+  });
+  register(guildJoinListener);
+
+  const reactionListenerOptions: ConstructorParameters<typeof DiscordReactionListener>[0] = {
+    ...listenerOptions,
+    runtime: params.runtime,
     dmEnabled: params.dmEnabled,
     groupDmEnabled: params.groupDmEnabled,
     groupDmChannels: params.groupDmChannels ?? [],
@@ -275,28 +225,39 @@ export function registerDiscordMonitorListeners(params: {
     allowFrom: params.allowFrom ?? [],
     groupPolicy: params.groupPolicy,
     allowNameMatching: isDangerousNameMatchingEnabled(params.discordConfig),
-    guildEntries: params.guildEntries,
-    logger: params.logger,
     onEvent: params.trackInboundEvent,
   };
-  registerDiscordListener(
-    params.client.listeners,
+  register(
     new DiscordReactionListener(reactionListenerOptions),
-  );
-  registerDiscordListener(
-    params.client.listeners,
     new DiscordReactionRemoveListener(reactionListenerOptions),
   );
-  registerDiscordListener(
-    params.client.listeners,
-    new DiscordThreadUpdateListener(params.cfg, params.accountId, params.logger),
+  const threadUpdateListener = new DiscordThreadUpdateListener(params.cfg, params.logger);
+  register(
+    threadUpdateListener,
+    new DiscordThreadReadyListener(threadUpdateListener),
+    new DiscordThreadDeleteListener(params.cfg, params.accountId, params.logger),
   );
 
+  let presenceListener: DiscordPresenceListener | undefined;
   if (params.discordConfig.intents?.presence) {
-    registerDiscordListener(
-      params.client.listeners,
-      new DiscordPresenceListener({ logger: params.logger, accountId: params.accountId }),
+    presenceListener = new DiscordPresenceListener({
+      ...listenerOptions,
+      allowNameMatching: isDangerousNameMatchingEnabled(params.discordConfig),
+    });
+    register(
+      presenceListener,
+      new DiscordPresenceGuildCreateListener(presenceListener),
+      new DiscordPresenceGuildDeleteListener(presenceListener),
+      new DiscordPresenceReadyListener(presenceListener),
     );
     params.runtime.log?.("discord: GuildPresences intent enabled — presence listener registered");
   }
+  return async () => {
+    const introductionsStopped = guildJoinListener.stop();
+    try {
+      await presenceListener?.stop();
+    } finally {
+      await introductionsStopped;
+    }
+  };
 }

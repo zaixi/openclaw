@@ -2,14 +2,11 @@ export { discordPlugin } from "./src/channel.js";
 export { discordSetupPlugin } from "./src/channel.setup.js";
 export {
   handleDiscordSubagentDeliveryTarget,
+  handleDiscordSubagentDeliveryTargetAsync,
   handleDiscordSubagentEnded,
-  handleDiscordSubagentSpawning,
 } from "./src/subagent-hooks.js";
-export {
-  type DiscordCredentialStatus,
-  inspectDiscordAccount,
-  type InspectedDiscordAccount,
-} from "./src/account-inspect.js";
+export { inspectDiscordAccount, type InspectedDiscordAccount } from "./src/account-inspect.js";
+export { type DiscordCredentialStatus } from "./src/token.js";
 export {
   createDiscordActionGate,
   listDiscordAccountIds,
@@ -22,10 +19,30 @@ export {
   resolveDiscordMaxLinesPerMessage,
 } from "./src/accounts.js";
 export { tryHandleDiscordMessageActionGuildAdmin } from "./src/actions/handle-action.guild-admin.js";
-export { handleDiscordMessageAction } from "./src/actions/handle-action.js";
+export { DiscordApiError, fetchDiscord, requestDiscord } from "./src/api.js";
+export { buildDiscordComponentMessage } from "./src/components.js";
+// Deprecated compatibility surface for existing @openclaw/discord/api.js consumers.
+export const handleDiscordMessageAction: typeof import("./src/actions/handle-action.js").handleDiscordMessageAction =
+  async (...args) =>
+    (await import("./src/actions/handle-action.js")).handleDiscordMessageAction(...args);
+export {
+  listDiscordDirectoryGroupsFromConfig,
+  listDiscordDirectoryPeersFromConfig,
+} from "./src/directory-config.js";
+export {
+  resolveDiscordGroupRequireMention,
+  resolveDiscordGroupToolPolicy,
+} from "./src/group-policy.js";
+export {
+  looksLikeDiscordTargetId,
+  normalizeDiscordMessagingTarget,
+  normalizeDiscordOutboundTarget,
+} from "./src/normalize.js";
+export { resolveOpenProviderRuntimeGroupPolicy as resolveDiscordRuntimeGroupPolicy } from "openclaw/plugin-sdk/runtime-group-policy";
+export { collectDiscordStatusIssues } from "./src/status-issues.js";
+
 export {
   buildDiscordComponentCustomId,
-  buildDiscordComponentMessage,
   buildDiscordComponentMessageFlags,
   buildDiscordInteractiveComponents,
   buildDiscordModalCustomId,
@@ -33,6 +50,17 @@ export {
   DISCORD_COMPONENT_ATTACHMENT_PREFIX,
   DISCORD_COMPONENT_CUSTOM_ID_KEY,
   DISCORD_MODAL_CUSTOM_ID_KEY,
+  DiscordFormModal,
+  formatDiscordComponentEventText,
+  parseDiscordComponentCustomId,
+  parseDiscordComponentCustomIdForInteraction,
+  parseDiscordComponentCustomIdForInteraction as parseDiscordComponentCustomIdForCarbon,
+  parseDiscordModalCustomId,
+  parseDiscordModalCustomIdForInteraction,
+  parseDiscordModalCustomIdForInteraction as parseDiscordModalCustomIdForCarbon,
+  readDiscordComponentSpec,
+  resolveDiscordComponentAttachmentName,
+  type ComponentData,
   type DiscordComponentBlock,
   type DiscordComponentBuildResult,
   type DiscordComponentButtonSpec,
@@ -44,42 +72,21 @@ export {
   type DiscordComponentSelectOption,
   type DiscordComponentSelectSpec,
   type DiscordComponentSelectType,
-  DiscordFormModal,
   type DiscordModalEntry,
   type DiscordModalFieldDefinition,
   type DiscordModalFieldSpec,
   type DiscordModalSpec,
-  formatDiscordComponentEventText,
-  parseDiscordComponentCustomId,
-  parseDiscordComponentCustomIdForCarbon,
-  parseDiscordModalCustomId,
-  parseDiscordModalCustomIdForCarbon,
-  readDiscordComponentSpec,
-  resolveDiscordComponentAttachmentName,
 } from "./src/components.js";
-export {
-  listDiscordDirectoryGroupsFromConfig,
-  listDiscordDirectoryPeersFromConfig,
-} from "./src/directory-config.js";
 export {
   getDiscordExecApprovalApprovers,
   isDiscordExecApprovalApprover,
   isDiscordExecApprovalClientEnabled,
   shouldSuppressLocalDiscordExecApprovalPrompt,
 } from "./src/exec-approvals.js";
-export {
-  resolveDiscordGroupRequireMention,
-  resolveDiscordGroupToolPolicy,
-} from "./src/group-policy.js";
 export type {
   DiscordInteractiveHandlerContext,
   DiscordInteractiveHandlerRegistration,
 } from "./src/interactive-dispatch.js";
-export {
-  looksLikeDiscordTargetId,
-  normalizeDiscordMessagingTarget,
-  normalizeDiscordOutboundTarget,
-} from "./src/normalize.js";
 export {
   type DiscordPluralKitConfig,
   fetchPluralKitMessageInfo,
@@ -88,34 +95,46 @@ export {
   type PluralKitSystemInfo,
 } from "./src/pluralkit.js";
 export {
-  type DiscordApplicationSummary,
-  type DiscordPrivilegedIntentsSummary,
-  type DiscordPrivilegedIntentStatus,
-  type DiscordProbe,
   fetchDiscordApplicationId,
   fetchDiscordApplicationSummary,
   parseApplicationIdFromToken,
   probeDiscord,
   resolveDiscordPrivilegedIntentsFromFlags,
+  type DiscordApplicationSummary,
+  type DiscordPrivilegedIntentsSummary,
+  type DiscordPrivilegedIntentStatus,
+  type DiscordProbe,
 } from "./src/probe.js";
 export { normalizeExplicitDiscordSessionKey } from "./src/session-key-normalization.js";
-export { collectDiscordStatusIssues } from "./src/status-issues.js";
 export {
+  parseDiscordTarget,
+  parseDiscordTarget as parseDiscordSendTarget,
+  resolveDiscordChannelId,
   type DiscordTarget,
+  type DiscordTarget as SendDiscordTarget,
   type DiscordTargetKind,
   type DiscordTargetParseOptions,
-  parseDiscordTarget,
-  resolveDiscordChannelId,
-  resolveDiscordTarget,
-} from "./src/targets.js";
+} from "./src/target-parsing.js";
+export { resolveDiscordTarget } from "./src/target-resolver.js";
 export { collectDiscordSecurityAuditFindings } from "./src/security-audit.js";
-export { resolveDiscordRuntimeGroupPolicy } from "./src/runtime-group-policy.js";
 export {
   DISCORD_ATTACHMENT_IDLE_TIMEOUT_MS,
   DISCORD_ATTACHMENT_TOTAL_TIMEOUT_MS,
   DISCORD_DEFAULT_INBOUND_WORKER_TIMEOUT_MS,
   DISCORD_DEFAULT_LISTENER_TIMEOUT_MS,
 } from "./src/monitor/timeouts.js";
+
+/**
+ * @deprecated Shipped `@openclaw/discord/api` compatibility only. Use native
+ * `AbortSignal.any` after filtering optional signals. Removal with the next
+ * plugin-SDK major.
+ */
+export function mergeAbortSignals(
+  signals: Array<AbortSignal | undefined>,
+): AbortSignal | undefined {
+  const activeSignals = signals.filter((signal): signal is AbortSignal => Boolean(signal));
+  return activeSignals.length > 1 ? AbortSignal.any(activeSignals) : activeSignals[0];
+}
 export type { DiscordSendComponents, DiscordSendEmbeds } from "./src/send.shared.js";
 export type { DiscordSendResult } from "./src/send.types.js";
 export type { DiscordTokenResolution } from "./src/token.js";

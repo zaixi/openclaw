@@ -1,230 +1,165 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import type { IncomingMessage } from "node:http";
+import { buffer } from "node:stream/consumers";
+import { withServer } from "openclaw/plugin-sdk/test-env";
+import { afterAll, expect, it, vi } from "vitest";
+import { createModelProviderConfig } from "../test-support/model-provider-config.test-support.js";
 import { buildXaiImageGenerationProvider } from "./image-generation-provider.js";
+import { buildXaiVideoGenerationProvider } from "./video-generation-provider.js";
 
-const {
-  resolveApiKeyForProviderMock,
-  postJsonRequestMock,
-  postMultipartRequestMock,
-  assertOkOrThrowHttpErrorMock,
-  resolveProviderHttpRequestConfigMock,
-  createProviderOperationDeadlineMock,
-  resolveProviderOperationTimeoutMsMock,
-  sanitizeConfiguredModelProviderRequestMock,
-} = vi.hoisted(() => ({
-  resolveApiKeyForProviderMock: vi.fn(async () => ({ apiKey: "xai-key" })),
-  postJsonRequestMock: vi.fn(),
-  postMultipartRequestMock: vi.fn(),
-  assertOkOrThrowHttpErrorMock: vi.fn(async () => {}),
-  resolveProviderHttpRequestConfigMock: vi.fn((params: Record<string, unknown>) => ({
-    baseUrl: params.baseUrl ?? params.defaultBaseUrl ?? "https://api.x.ai/v1",
-    allowPrivateNetwork: false,
-    headers: new Headers(params.defaultHeaders as HeadersInit | undefined),
-    dispatcherPolicy: undefined,
-  })),
-  createProviderOperationDeadlineMock: vi.fn((params: Record<string, unknown>) => ({
-    timeoutMs: params.timeoutMs,
-    label: params.label,
-  })),
-  resolveProviderOperationTimeoutMsMock: vi.fn(
-    (params: Record<string, unknown>) => params.defaultTimeoutMs ?? 60000,
-  ),
-  sanitizeConfiguredModelProviderRequestMock: vi.fn((request) => request),
-}));
-
+vi.hoisted(() => vi.resetModules());
+vi.unmock("openclaw/plugin-sdk/provider-http");
+// mock-isolation: Synthetic credentials only; never consult host auth storage.
 vi.mock("openclaw/plugin-sdk/provider-auth-runtime", () => ({
-  resolveApiKeyForProvider: resolveApiKeyForProviderMock,
+  resolveApiKeyForProvider: async () => ({ apiKey: "test-xai-key" }),
 }));
+afterAll(() => vi.resetModules());
 
-vi.mock("openclaw/plugin-sdk/provider-http", () => ({
-  assertOkOrThrowHttpError: assertOkOrThrowHttpErrorMock,
-  createProviderOperationDeadline: createProviderOperationDeadlineMock,
-  postJsonRequest: postJsonRequestMock,
-  postMultipartRequest: postMultipartRequestMock,
-  resolveProviderHttpRequestConfig: resolveProviderHttpRequestConfigMock,
-  resolveProviderOperationTimeoutMs: resolveProviderOperationTimeoutMsMock,
-  sanitizeConfiguredModelProviderRequest: sanitizeConfiguredModelProviderRequestMock,
-}));
-
-vi.mock("openclaw/plugin-sdk/text-runtime", () => ({
-  normalizeOptionalString: (v: unknown) => (typeof v === "string" ? v.trim() : undefined),
-  normalizeOptionalLowercaseString: (v: unknown) =>
-    typeof v === "string" ? v.trim().toLowerCase() : undefined,
-  readStringValue: (v: unknown) => (typeof v === "string" ? v.trim() : undefined),
-}));
-
-describe("xai image generation provider", () => {
-  afterEach(() => {
-    resolveApiKeyForProviderMock.mockClear();
-    postJsonRequestMock.mockReset();
-    assertOkOrThrowHttpErrorMock.mockClear();
-    resolveProviderHttpRequestConfigMock.mockClear();
-    createProviderOperationDeadlineMock.mockClear();
-    resolveProviderOperationTimeoutMsMock.mockClear();
-    sanitizeConfiguredModelProviderRequestMock.mockClear();
-  });
-
-  it("builds provider with correct models, default, and capabilities", () => {
-    const provider = buildXaiImageGenerationProvider();
-    expect(provider.id).toBe("xai");
-    expect(provider.label).toBe("xAI");
-    expect(provider.defaultModel).toBe("grok-imagine-image");
-    expect(provider.models).toEqual(["grok-imagine-image", "grok-imagine-image-pro"]);
-    expect(provider.capabilities.generate.maxCount).toBe(4);
-    expect(provider.capabilities.generate.supportsAspectRatio).toBe(true);
-    expect(provider.capabilities.geometry?.aspectRatios).toEqual([
-      "1:1",
-      "16:9",
-      "9:16",
-      "4:3",
-      "3:4",
-      "2:3",
-      "3:2",
-    ]);
-    expect(provider.capabilities.edit.enabled).toBe(true);
-    expect(provider.capabilities.edit.maxInputImages).toBe(5);
-    expect(provider.isConfigured).toBeDefined();
-    expect(provider.generateImage).toBeDefined();
-  });
-
-  it("uses main provider URL and resolves auth for generation", async () => {
-    postJsonRequestMock.mockResolvedValue({
-      response: {
-        json: async () => ({
-          data: [{ b64_json: Buffer.from("testpng").toString("base64") }],
-        }),
+const media = Buffer.from("generated-media");
+type Kind = "image" | "edit" | "video";
+type Captured = Pick<IncomingMessage, "url" | "method" | "headers"> & { body: string };
+async function generate(kind: Kind, baseUrl: string, allowPrivateNetwork?: boolean) {
+  const req = {
+    provider: "xai",
+    model: kind === "video" ? "grok-imagine-video" : "grok-imagine-image",
+    prompt: "transport proof",
+    cfg: createModelProviderConfig({
+      xai: {
+        baseUrl,
+        apiKey: "test-xai-key",
+        models: [],
+        request: { allowPrivateNetwork, headers: { "X-Xai-Trace": "transport-proof" } },
       },
-      release: vi.fn(async () => {}),
+    }),
+  };
+  return kind === "video"
+    ? (await buildXaiVideoGenerationProvider().generateVideo(req)).videos[0]?.buffer
+    : (
+        await buildXaiImageGenerationProvider().generateImage({
+          ...req,
+          ...(kind === "edit" ? { inputImages: [{ buffer: media, mimeType: "image/png" }] } : {}),
+        })
+      ).images[0]?.buffer;
+}
+
+async function withXaiServer(
+  run: (baseUrl: string, requests: Captured[]) => Promise<void>,
+  externalImage?: string,
+  redirect = false,
+) {
+  const requests: Captured[] = [];
+  let origin = "";
+  await withServer(
+    (req, res) => {
+      void (async () => {
+        requests.push({
+          method: req.method,
+          url: req.url,
+          headers: req.headers,
+          body: (await buffer(req)).toString(),
+        });
+        if (req.url === "/redirect.png") {
+          res.writeHead(302, { Location: externalImage });
+          res.end();
+        } else if (req.url === "/media/generated.mp4") {
+          res.writeHead(200, { "content-type": "video/mp4" });
+          res.end(media);
+        } else {
+          res.setHeader("content-type", "application/json");
+          const imageUrl = redirect ? `${origin}/redirect.png` : externalImage;
+          const routes: Record<string, unknown> = {
+            "/v1/images/generations": {
+              data: [imageUrl ? { url: imageUrl } : { b64_json: media.toString("base64") }],
+            },
+            "/v1/images/edits": { data: [{ b64_json: media.toString("base64") }] },
+            "/v1/videos/generations": { request_id: "local_request" },
+            "/v1/videos/local_request": {
+              status: "done",
+              video: { url: `${origin}/media/generated.mp4` },
+            },
+          };
+          res.writeHead(req.url && req.url in routes ? 200 : 404);
+          res.end(JSON.stringify(routes[req.url ?? ""]));
+        }
+      })().catch((error: unknown) => {
+        res.writeHead(500);
+        res.end(String(error));
+      });
+    },
+    async (url) => {
+      origin = url;
+      await run(`${url}/v1`, requests);
+    },
+  );
+}
+
+it.each(["image", "edit", "video"] as const)(
+  "allows opted-in private %s requests",
+  async (kind) => {
+    await withXaiServer(async (baseUrl, requests) => {
+      expect(await generate(kind, baseUrl, true)).toEqual(media);
+      const headers = { authorization: "Bearer test-xai-key" };
+      if (kind !== "video") {
+        expect(requests).toMatchObject([
+          { url: `/v1/images/${kind === "edit" ? "edits" : "generations"}`, headers },
+        ]);
+        return;
+      }
+      const videoHeaders = { ...headers, "x-xai-trace": "transport-proof" };
+      expect(requests).toMatchObject([
+        { method: "POST", url: "/v1/videos/generations", headers: videoHeaders },
+        { method: "GET", url: "/v1/videos/local_request", headers: videoHeaders },
+        { method: "GET", url: "/media/generated.mp4" },
+      ]);
+      expect(JSON.parse(requests[0]?.body ?? "{}")).toMatchObject({
+        model: "grok-imagine-video",
+        prompt: "transport proof",
+      });
+      expect(requests[2]?.headers.authorization).toBeUndefined();
+      expect(requests[2]?.headers["x-xai-trace"]).toBeUndefined();
     });
+  },
+);
 
-    const provider = buildXaiImageGenerationProvider();
-    await provider.generateImage({
-      provider: "xai",
-      model: "grok-imagine-image",
-      prompt: "test prompt",
-      aspectRatio: "2:3",
-      resolution: "2K",
-      cfg: {
-        models: {
-          providers: {
-            xai: {
-              baseUrl: "https://custom.x.ai/v1",
-            },
-          },
-        },
-      },
-    } as any);
-
-    expect(resolveApiKeyForProviderMock).toHaveBeenCalledWith(
-      expect.objectContaining({ provider: "xai" }),
+it.each([
+  ["image", undefined],
+  ["image", false],
+  ["video", undefined],
+  ["video", false],
+] as const)("blocks private %s requests with opt-in %s", async (kind, optIn) => {
+  await withXaiServer(async (baseUrl, requests) => {
+    await expect(generate(kind, baseUrl, optIn)).rejects.toThrow(
+      kind === "image"
+        ? /private\/internal\/special-use/
+        : expect.objectContaining({
+            name: "SsrFBlockedError",
+            message: expect.stringContaining("private/internal/special-use IP address"),
+          }),
     );
-    expect(resolveProviderHttpRequestConfigMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        provider: "xai",
-        capability: "image",
-        baseUrl: "https://custom.x.ai/v1",
-      }),
-    );
-    expect(postJsonRequestMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        url: expect.stringContaining("/images/generations"),
-        body: expect.objectContaining({
-          aspect_ratio: "2:3",
-          resolution: "2k",
-        }),
-      }),
-    );
-  });
-
-  it("supports edit with exact user-provided payload format including image object with type image_url", async () => {
-    postJsonRequestMock.mockResolvedValue({
-      response: {
-        json: async () => ({
-          data: [
-            {
-              b64_json:
-                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYGD4z0ABAAEfAG0B0xMAAAAASUVORK5CYII=",
-              mime_type: "image/png",
-            },
-          ],
-        }),
-      },
-      release: vi.fn(async () => {}),
-    });
-
-    const provider = buildXaiImageGenerationProvider();
-    const buffer = Buffer.from("fakeimage");
-    await provider.generateImage({
-      provider: "xai",
-      model: "grok-imagine-image-pro",
-      prompt: "Render this as a pencil sketch with detailed shading",
-      inputImages: [
-        {
-          buffer,
-          mimeType: "image/png",
-        },
-      ],
-      cfg: {},
-    } as any);
-
-    expect(postJsonRequestMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        url: expect.stringContaining("/images/edits"),
-        body: expect.objectContaining({
-          model: "grok-imagine-image-pro",
-          prompt: "Render this as a pencil sketch with detailed shading",
-          image: {
-            url: expect.stringContaining("data:image/png;base64,"),
-            type: "image_url",
-          },
-          response_format: "b64_json",
-        }),
-      }),
-    );
-  });
-
-  it("uses the plural xAI images payload for multiple edit inputs", async () => {
-    postJsonRequestMock.mockResolvedValue({
-      response: {
-        json: async () => ({
-          data: [
-            {
-              b64_json: Buffer.from("edited").toString("base64"),
-              mime_type: "image/png",
-            },
-          ],
-        }),
-      },
-      release: vi.fn(async () => {}),
-    });
-
-    const provider = buildXaiImageGenerationProvider();
-    await provider.generateImage({
-      provider: "xai",
-      model: "grok-imagine-image",
-      prompt: "Combine the references",
-      inputImages: [
-        { buffer: Buffer.from("first"), mimeType: "image/png" },
-        { buffer: Buffer.from("second"), mimeType: "image/jpeg" },
-      ],
-      cfg: {},
-    } as any);
-
-    expect(postJsonRequestMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        url: expect.stringContaining("/images/edits"),
-        body: expect.objectContaining({
-          images: [
-            {
-              url: expect.stringContaining("data:image/png;base64,"),
-              type: "image_url",
-            },
-            {
-              url: expect.stringContaining("data:image/jpeg;base64,"),
-              type: "image_url",
-            },
-          ],
-        }),
-      }),
-    );
+    expect(requests).toHaveLength(0);
   });
 });
+
+it.each([false, true])(
+  "does not authorize another private image origin (redirect: %s)",
+  async (redirect) => {
+    let downloads = 0;
+    await withServer(
+      (_req, res) => {
+        downloads++;
+        res.end(media);
+      },
+      async (imageBaseUrl) => {
+        await withXaiServer(
+          async (baseUrl) => {
+            await expect(generate("image", baseUrl, true)).rejects.toThrow(
+              /private\/internal\/special-use/,
+            );
+            expect(downloads).toBe(0);
+          },
+          `${imageBaseUrl}/image.png`,
+          redirect,
+        );
+      },
+    );
+  },
+);

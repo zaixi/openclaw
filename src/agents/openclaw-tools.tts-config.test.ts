@@ -1,327 +1,179 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi, type Mock } from "vitest";
+import { clearRuntimeConfigSnapshot, setRuntimeConfigSnapshot } from "../config/io.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
+import { createOpenClawTools, createOpenClawToolsAsync } from "./openclaw-tools.js";
+import type { OpenClawToolsOptions } from "./openclaw-tools.types.js";
+import { createHostSandboxFsBridge } from "./test-helpers/host-sandbox-fs-bridge.js";
 import type { AnyAgentTool } from "./tools/common.js";
+import type { MediaGenerateToolOptions } from "./tools/media-generate-background.js";
 
 const mocks = vi.hoisted(() => {
-  const stubTool = (name: string) =>
-    ({
-      name,
-      label: name,
-      displaySummary: name,
-      description: name,
-      parameters: { type: "object", properties: {} },
-      execute: vi.fn(),
-    }) satisfies AnyAgentTool;
-
+  const stubTool = (name: string): AnyAgentTool => ({
+    name,
+    label: name,
+    displaySummary: name,
+    description: name,
+    parameters: { type: "object", properties: {} },
+    execute: vi.fn(),
+  });
+  const mediaFactory = (name: string) =>
+    vi.fn((_options?: MediaGenerateToolOptions) => stubTool(name));
   return {
-    stubTool,
-    createCronToolOptions: vi.fn(),
-    textToSpeech: vi.fn(async () => ({
+    cron: vi.fn((_options: unknown) => stubTool("cron")),
+    transcripts: vi.fn((_options: unknown) => stubTool("transcripts")),
+    status: vi.fn((_options: unknown) => stubTool("session_status")),
+    image: mediaFactory("image_generate"),
+    music: mediaFactory("music_generate"),
+    video: mediaFactory("video_generate"),
+    textToSpeech: vi.fn<typeof import("../tts/tts.js").textToSpeech>(async () => ({
       success: true,
       audioPath: "/tmp/openclaw/tts-config-test.opus",
       provider: "microsoft",
-      voiceCompatible: true,
     })),
   };
 });
 
-vi.mock("./openclaw-plugin-tools.js", () => ({
-  resolveOpenClawPluginToolsForOptions: () => [],
-}));
+vi.mock("./tools/cron-tool.js", () => ({ createCronTool: mocks.cron }));
+vi.mock("./tools/transcripts-tool.js", () => ({ createTranscriptsTool: mocks.transcripts }));
+vi.mock("./tools/session-status-tool.js", () => ({ createSessionStatusTool: mocks.status }));
+vi.mock("./tools/image-generate-tool.js", () => ({ createImageGenerateTool: mocks.image }));
+vi.mock("./tools/music-generate-tool.js", () => ({ createMusicGenerateTool: mocks.music }));
+vi.mock("./tools/video-generate-tool.js", () => ({ createVideoGenerateTool: mocks.video }));
+vi.mock("../tts/tts.js", () => ({ textToSpeech: mocks.textToSpeech }));
 
-vi.mock("./openclaw-tools.nodes-workspace-guard.js", () => ({
-  applyNodesToolWorkspaceGuard: (tool: AnyAgentTool) => tool,
-}));
+function createTools(options: OpenClawToolsOptions) {
+  return createOpenClawTools({ disableMessageTool: true, disablePluginTools: true, ...options });
+}
+function expectOptions(mock: Mock, options: object, ...rest: unknown[]) {
+  expect(mock).toHaveBeenLastCalledWith(expect.objectContaining(options), ...rest);
+}
+const channelCaller = {
+  kind: "channel",
+  channel: "discord",
+  accountId: "delivery",
+  senderId: "requester",
+};
+const cronKey = "agent:main:cron:daily-media";
+const cronRunKey = `${cronKey}:run:run-123`;
+const qaKey = "agent:main:qa-channel:default:direct:media-requester";
+const mediaModel = { primary: "fixture/model" };
 
-vi.mock("./tools/agents-list-tool.js", () => ({
-  createAgentsListTool: () => mocks.stubTool("agents_list"),
-}));
+beforeEach(() => {
+  setRuntimeConfigSnapshot({});
+  vi.clearAllMocks();
+});
+afterEach(() => clearRuntimeConfigSnapshot());
 
-vi.mock("./tools/canvas-tool.js", () => ({
-  createCanvasTool: () => mocks.stubTool("canvas"),
-}));
+it("passes the session agent and active account configuration into TTS", async () => {
+  const config = {
+    agents: { entries: { reader: {}, main: {} } },
+    channels: { feishu: { accounts: { "feishu-main": { tts: { provider: "microsoft" } } } } },
+  } satisfies OpenClawConfig;
+  const tool = createTools({
+    config,
+    agentSessionKey: "agent:reader:feishu:chat:123",
+    agentChannel: "feishu",
+    agentAccountId: "feishu-main",
+  }).find((candidate) => candidate.name === "tts");
+  expect(tool).toBeDefined();
+  await tool?.execute("call-1", { text: "hello from reader" });
+  expectOptions(mocks.textToSpeech, {
+    text: "hello from reader",
+    agentId: "reader",
+    channel: "feishu",
+    accountId: "feishu-main",
+  });
+  expect(mocks.textToSpeech.mock.calls[0]?.[0].cfg).toBe(config);
+});
 
-vi.mock("./tools/cron-tool.js", () => ({
-  createCronTool: (options: unknown) => {
-    mocks.createCronToolOptions(options);
-    return mocks.stubTool("cron");
+it.each([
+  ["delivery account", {}, { caller: expect.objectContaining(channelCaller) }],
+  ["missing channel", { gatewayCallerChannel: null }, { callerUnavailable: true }],
+  ["local caller", { gatewayCallerLocal: true }, { callerUnavailable: true }],
+  [
+    "local schedule",
+    { gatewayCallerLocal: true, gatewayCallerScheduled: true },
+    { caller: { kind: "operator", source: "scheduled" } },
+  ],
+] as const)("constructs transcripts with %s provenance", (scenario, options, expected) => {
+  createTools({
+    agentChannel: "discord",
+    agentAccountId: "delivery",
+    gatewayCallerAccountId: scenario === "delivery account" ? undefined : "creator",
+    requesterSenderId: scenario === "local schedule" ? undefined : "requester",
+    ...options,
+  });
+  expectOptions(mocks.transcripts, expected);
+  if (scenario === "missing channel") {
+    expect(mocks.transcripts.mock.lastCall?.[0]).not.toHaveProperty("caller");
+  }
+});
+
+it.each([
+  [cronKey, cronRunKey, cronRunKey],
+  [qaKey, "agent:main:main", qaKey],
+  ["agent:main:policy", "agent:work:run", "agent:main:policy"],
+])(
+  "passes a separate durable requester key for background media from %s",
+  async (agentSessionKey, runSessionKey, taskSessionKey) => {
+    await createOpenClawToolsAsync({
+      disableMessageTool: true,
+      disablePluginTools: true,
+      authProfileStore: { version: 1, profiles: {} },
+      config: {
+        agents: {
+          entries: { main: {}, work: {} },
+          defaults: { mediaModels: { image: mediaModel, music: mediaModel, video: mediaModel } },
+        },
+      },
+      agentSessionKey,
+      sandboxAgentId: "main",
+      sandboxed: true,
+      sandboxRoot: "/sandbox",
+      sandboxFsBridge: createHostSandboxFsBridge("/sandbox"),
+      runSessionKey,
+      onYield: vi.fn(),
+    });
+    const expectedOptions = {
+      agentSessionKey: taskSessionKey,
+      requesterRunSessionKey: runSessionKey,
+      sandboxSessionKey: agentSessionKey,
+      sandboxAgentId: "main",
+      requesterAgentId: runSessionKey.startsWith("agent:work:") ? "work" : "main",
+    };
+    for (const factory of [mocks.image, mocks.video, mocks.music]) {
+      expectOptions(factory, expectedOptions, true);
+    }
   },
-}));
+);
 
-vi.mock("./tools/gateway-tool.js", () => ({
-  createGatewayTool: () => mocks.stubTool("gateway"),
-}));
-
-vi.mock("./tools/image-generate-tool.js", () => ({
-  createImageGenerateTool: () => mocks.stubTool("image_generate"),
-}));
-
-vi.mock("./tools/image-tool.js", () => ({
-  createImageTool: () => mocks.stubTool("image"),
-}));
-
-vi.mock("./tools/message-tool.js", () => ({
-  createMessageTool: () => mocks.stubTool("message"),
-}));
-
-vi.mock("./tools/music-generate-tool.js", () => ({
-  createMusicGenerateTool: () => mocks.stubTool("music_generate"),
-}));
-
-vi.mock("./tools/nodes-tool.js", () => ({
-  createNodesTool: () => mocks.stubTool("nodes"),
-}));
-
-vi.mock("./tools/pdf-tool.js", () => ({
-  createPdfTool: () => mocks.stubTool("pdf"),
-}));
-
-vi.mock("./tools/session-status-tool.js", () => ({
-  createSessionStatusTool: () => mocks.stubTool("session_status"),
-}));
-
-vi.mock("./tools/sessions-history-tool.js", () => ({
-  createSessionsHistoryTool: () => mocks.stubTool("sessions_history"),
-}));
-
-vi.mock("./tools/sessions-list-tool.js", () => ({
-  createSessionsListTool: () => mocks.stubTool("sessions_list"),
-}));
-
-vi.mock("./tools/sessions-send-tool.js", () => ({
-  createSessionsSendTool: () => mocks.stubTool("sessions_send"),
-}));
-
-vi.mock("./tools/sessions-spawn-tool.js", () => ({
-  createSessionsSpawnTool: () => mocks.stubTool("sessions_spawn"),
-}));
-
-vi.mock("./tools/sessions-yield-tool.js", () => ({
-  createSessionsYieldTool: () => mocks.stubTool("sessions_yield"),
-}));
-
-vi.mock("./tools/subagents-tool.js", () => ({
-  createSubagentsTool: () => mocks.stubTool("subagents"),
-}));
-
-vi.mock("./tools/update-plan-tool.js", () => ({
-  createUpdatePlanTool: () => mocks.stubTool("update_plan"),
-}));
-
-vi.mock("./tools/video-generate-tool.js", () => ({
-  createVideoGenerateTool: () => mocks.stubTool("video_generate"),
-}));
-
-vi.mock("./tools/web-tools.js", () => ({
-  createWebFetchTool: () => mocks.stubTool("web_fetch"),
-  createWebSearchTool: () => mocks.stubTool("web_search"),
-}));
-
-vi.mock("../tts/tts.js", () => ({
-  textToSpeech: mocks.textToSpeech,
-}));
-
-describe("createOpenClawTools TTS config wiring", () => {
-  beforeEach(() => {
-    mocks.createCronToolOptions.mockClear();
-    mocks.textToSpeech.mockClear();
+it("passes channel delivery into cron", () => {
+  createTools({
+    agentSessionKey: "agent:main:matrix:channel:!abcdef1234567890:example.org",
+    agentChannel: "matrix",
+    agentAccountId: "bot-a",
+    agentTo: "room:!FallbackRoom:Example.Org",
+    agentThreadId: "$FallbackThread:Example.Org",
+    currentChannelId: "room:!AbCdEf1234567890:example.org",
+    currentThreadTs: "$RootEvent:Example.Org",
   });
-
-  it("passes the resolved shared config into the tts tool", async () => {
-    const injectedConfig = {
-      messages: {
-        tts: {
-          auto: "always",
-          provider: "microsoft",
-          providers: {
-            microsoft: {
-              voice: "en-US-AvaNeural",
-            },
-          },
-        },
-      },
-    } satisfies OpenClawConfig;
-
-    const { __testing, createOpenClawTools } = await import("./openclaw-tools.js");
-    __testing.setDepsForTest({ config: injectedConfig });
-
-    try {
-      const tool = createOpenClawTools({
-        disableMessageTool: true,
-        disablePluginTools: true,
-      }).find((candidate) => candidate.name === "tts");
-
-      if (!tool) {
-        throw new Error("missing tts tool");
-      }
-
-      await tool.execute("call-1", { text: "hello from config" });
-
-      expect(mocks.textToSpeech).toHaveBeenCalledWith(
-        expect.objectContaining({
-          text: "hello from config",
-          cfg: injectedConfig,
-        }),
-      );
-    } finally {
-      __testing.setDepsForTest();
-    }
-  });
-
-  it("passes the resolved session agent id into the tts tool", async () => {
-    const injectedConfig = {
-      agents: {
-        list: [{ id: "reader" }, { id: "main" }],
-      },
-    } satisfies OpenClawConfig;
-
-    const { __testing, createOpenClawTools } = await import("./openclaw-tools.js");
-    __testing.setDepsForTest({ config: injectedConfig });
-
-    try {
-      const tool = createOpenClawTools({
-        agentSessionKey: "agent:reader:telegram:chat:123",
-        disableMessageTool: true,
-        disablePluginTools: true,
-      }).find((candidate) => candidate.name === "tts");
-
-      if (!tool) {
-        throw new Error("missing tts tool");
-      }
-
-      await tool.execute("call-1", { text: "hello from reader" });
-
-      expect(mocks.textToSpeech).toHaveBeenCalledWith(
-        expect.objectContaining({
-          text: "hello from reader",
-          agentId: "reader",
-        }),
-      );
-    } finally {
-      __testing.setDepsForTest();
-    }
-  });
-
-  it("passes the active account id into the tts tool", async () => {
-    const injectedConfig = {
-      channels: {
-        feishu: {
-          accounts: {
-            "feishu-main": {
-              tts: {
-                provider: "microsoft",
-              },
-            },
-          },
-        },
-      },
-    } satisfies OpenClawConfig;
-
-    const { __testing, createOpenClawTools } = await import("./openclaw-tools.js");
-    __testing.setDepsForTest({ config: injectedConfig });
-
-    try {
-      const tool = createOpenClawTools({
-        agentChannel: "feishu",
-        agentAccountId: "feishu-main",
-        disableMessageTool: true,
-        disablePluginTools: true,
-      }).find((candidate) => candidate.name === "tts");
-
-      if (!tool) {
-        throw new Error("missing tts tool");
-      }
-
-      await tool.execute("call-1", { text: "hello from account" });
-
-      expect(mocks.textToSpeech).toHaveBeenCalledWith(
-        expect.objectContaining({
-          text: "hello from account",
-          cfg: injectedConfig,
-          channel: "feishu",
-          accountId: "feishu-main",
-        }),
-      );
-    } finally {
-      __testing.setDepsForTest();
-    }
+  expectOptions(mocks.cron, {
+    currentDeliveryContext: {
+      channel: "matrix",
+      to: "room:!AbCdEf1234567890:example.org",
+      accountId: "bot-a",
+      threadId: "$RootEvent:Example.Org",
+    },
   });
 });
 
-describe("createOpenClawTools cron context wiring", () => {
-  beforeEach(() => {
-    mocks.createCronToolOptions.mockClear();
+it("passes self-remove scope into cron", () => {
+  createTools({
+    agentSessionKey: "agent:main:cron:job-current",
+    cronSelfRemoveOnlyJobId: "job-current",
   });
-
-  it("passes preserved channel delivery context into the cron tool", async () => {
-    const { createOpenClawTools } = await import("./openclaw-tools.js");
-
-    createOpenClawTools({
-      agentSessionKey: "agent:main:matrix:channel:!abcdef1234567890:example.org",
-      agentChannel: "matrix",
-      agentAccountId: "bot-a",
-      agentTo: "room:!FallbackRoom:Example.Org",
-      agentThreadId: "$FallbackThread:Example.Org",
-      currentChannelId: "room:!AbCdEf1234567890:example.org",
-      currentThreadTs: "$RootEvent:Example.Org",
-      disableMessageTool: true,
-      disablePluginTools: true,
-    });
-
-    expect(mocks.createCronToolOptions).toHaveBeenCalledWith({
-      agentSessionKey: "agent:main:matrix:channel:!abcdef1234567890:example.org",
-      currentDeliveryContext: {
-        channel: "matrix",
-        to: "room:!AbCdEf1234567890:example.org",
-        accountId: "bot-a",
-        threadId: "$RootEvent:Example.Org",
-      },
-    });
-  });
-
-  it("uses agent route context when auto-threading context is unavailable", async () => {
-    const { createOpenClawTools } = await import("./openclaw-tools.js");
-
-    createOpenClawTools({
-      agentSessionKey: "agent:main:matrix:channel:!abcdef1234567890:example.org",
-      agentChannel: "matrix",
-      agentAccountId: "bot-a",
-      agentTo: "room:!FallbackRoom:Example.Org",
-      agentThreadId: "$FallbackThread:Example.Org",
-      disableMessageTool: true,
-      disablePluginTools: true,
-    });
-
-    expect(mocks.createCronToolOptions).toHaveBeenCalledWith({
-      agentSessionKey: "agent:main:matrix:channel:!abcdef1234567890:example.org",
-      currentDeliveryContext: {
-        channel: "matrix",
-        to: "room:!FallbackRoom:Example.Org",
-        accountId: "bot-a",
-        threadId: "$FallbackThread:Example.Org",
-      },
-    });
-  });
-
-  it("passes self-remove scope into the cron tool", async () => {
-    const { createOpenClawTools } = await import("./openclaw-tools.js");
-
-    createOpenClawTools({
-      agentSessionKey: "agent:main:cron:job-current",
-      cronSelfRemoveOnlyJobId: "job-current",
-      disableMessageTool: true,
-      disablePluginTools: true,
-    });
-
-    expect(mocks.createCronToolOptions).toHaveBeenCalledWith({
-      agentSessionKey: "agent:main:cron:job-current",
-      currentDeliveryContext: {
-        channel: undefined,
-        to: undefined,
-        accountId: undefined,
-        threadId: undefined,
-      },
-      selfRemoveOnlyJobId: "job-current",
-    });
+  expectOptions(mocks.cron, {
+    agentSessionKey: "agent:main:cron:job-current",
+    selfRemoveOnlyJobId: "job-current",
   });
 });

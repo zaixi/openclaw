@@ -1,523 +1,347 @@
 import { randomUUID } from "node:crypto";
-import * as carbonGateway from "@buape/carbon/gateway";
-import type { APIGatewayBotInfo } from "discord-api-types/v10";
-import * as httpsProxyAgent from "https-proxy-agent";
-import type { DiscordAccountConfig } from "openclaw/plugin-sdk/config-types";
-import { formatErrorMessage } from "openclaw/plugin-sdk/error-runtime";
+import type { Agent as HttpAgent } from "node:http";
+import { Agent as HttpsAgent } from "node:https";
+import type { DiscordAccountConfig } from "openclaw/plugin-sdk/config-contracts";
+import { createNodeProxyAgent } from "openclaw/plugin-sdk/fetch-runtime";
 import {
-  captureHttpExchange,
-  captureWsEvent,
+  captureWsEventAsync,
   resolveEffectiveDebugProxyUrl,
   resolveDebugProxySettings,
 } from "openclaw/plugin-sdk/proxy-capture";
-import { danger } from "openclaw/plugin-sdk/runtime-env";
+import { danger, warn } from "openclaw/plugin-sdk/runtime-env";
 import type { RuntimeEnv } from "openclaw/plugin-sdk/runtime-env";
-import { fetchWithSsrFGuard } from "openclaw/plugin-sdk/ssrf-runtime";
-import { normalizeLowercaseStringOrEmpty } from "openclaw/plugin-sdk/text-runtime";
-import * as ws from "ws";
+import { asFiniteNumber } from "openclaw/plugin-sdk/string-coerce-runtime";
+import { truncateWithMarker } from "openclaw/plugin-sdk/string-normalization-runtime";
+import { WebSocket } from "openclaw/plugin-sdk/websocket-runtime";
+import { assertDiscordEndpointGatewayUrl, getDiscordEndpointRuntime } from "../endpoint-runtime.js";
+import * as discordGateway from "../internal/gateway.js";
+import { createDiscordDnsLookup, createDiscordEndpointDnsLookup } from "../network-config.js";
 import { validateDiscordProxyUrl } from "../proxy-fetch.js";
+import { resolveDiscordVoiceEnabled } from "../voice/config.js";
 import { DISCORD_GATEWAY_TRANSPORT_ACTIVITY_EVENT } from "./gateway-handle.js";
+import {
+  fetchDiscordGatewayInfoWithTimeout,
+  fetchDiscordGatewayMetadataGuarded,
+  resolveDiscordGatewayInfoTimeoutMs,
+  resolveGatewayInfoWithFallback,
+  type DiscordGatewayFetch,
+} from "./gateway-metadata.js";
 
-const DISCORD_GATEWAY_BOT_URL = "https://discord.com/api/v10/gateway/bot";
-const DISCORD_API_HOST = "discord.com";
-const DEFAULT_DISCORD_GATEWAY_URL = "wss://gateway.discord.gg/";
-const DEFAULT_DISCORD_GATEWAY_INFO_TIMEOUT_MS = 30_000;
-const MAX_DISCORD_GATEWAY_INFO_TIMEOUT_MS = 120_000;
-const DISCORD_GATEWAY_INFO_TIMEOUT_ENV = "OPENCLAW_DISCORD_GATEWAY_INFO_TIMEOUT_MS";
-const DISCORD_GATEWAY_METADATA_FALLBACK_LOG_INTERVAL_MS = 60_000;
-const DISCORD_GATEWAY_HANDSHAKE_TIMEOUT_MS = 30_000;
+const DISCORD_GATEWAY_POLICY_VIOLATION_CLOSE_CODE = 1008;
+const DISCORD_GATEWAY_WS_RECEIVER_LIMIT_CODE = "WS_ERR_TOO_MANY_BUFFERED_PARTS";
+const DISCORD_GATEWAY_CLOSE_REASON_LOG_MAX_CHARS = 240;
+const discordDnsLookup = createDiscordDnsLookup();
 
-type DiscordGatewayMetadataResponse = Pick<Response, "ok" | "status" | "text">;
-type DiscordGatewayFetchInit = Record<string, unknown> & {
-  headers?: Record<string, string>;
-};
-type DiscordGatewayFetch = (
-  input: string,
-  init?: DiscordGatewayFetchInit,
-) => Promise<DiscordGatewayMetadataResponse>;
-
-type DiscordGatewayMetadataError = Error & { transient?: boolean };
-type DiscordGatewayWebSocketCtor = new (
-  url: string,
-  options?: { agent?: unknown; handshakeTimeout?: number },
-) => ws.WebSocket;
-const registrationPromises = new WeakMap<carbonGateway.GatewayPlugin, Promise<void>>();
-const gatewayMetadataFallbackLogLastAt = new WeakMap<RuntimeEnv, number>();
-type CarbonGatewayRegistrationState = {
-  client?: Parameters<carbonGateway.GatewayPlugin["registerClient"]>[0];
-  ws?: unknown;
-  isConnecting?: boolean;
+type DiscordGatewayWebSocketAgent = InstanceType<typeof HttpsAgent> | HttpAgent;
+type DiscordGatewayEndpoint = Readonly<{
+  gatewayBotUrl: string;
+  gatewayOrigin: string;
+  fetch: typeof fetch;
+}>;
+const registrationPromises = new WeakMap<discordGateway.GatewayPlugin, Promise<void>>();
+type DiscordGatewayClient = Parameters<discordGateway.GatewayPlugin["registerClient"]>[0];
+type DiscordGatewayTransportErrorDetails = {
+  name?: string;
+  message: string;
+  code?: string;
+  closeCode?: number;
+  statusCode?: number;
 };
 
-function resolveFetchInputUrl(input: RequestInfo | URL): string {
-  if (typeof input === "string") {
-    return input;
-  }
-  if (input instanceof URL) {
-    return input.toString();
-  }
-  return input.url;
+function describeDiscordGatewayTransportError(error: Error): DiscordGatewayTransportErrorDetails {
+  const fields = error as Error & Record<string, unknown>;
+  const rawCode = fields.code;
+  const code = typeof rawCode === "string" && rawCode ? rawCode : undefined;
+  const closeCode = asFiniteNumber(fields.closeCode);
+  const statusCode = asFiniteNumber(fields.statusCode);
+  return {
+    ...(error.name ? { name: error.name } : {}),
+    message: error.message,
+    ...(code ? { code } : {}),
+    ...(closeCode !== undefined ? { closeCode } : {}),
+    ...(statusCode !== undefined ? { statusCode } : {}),
+  };
 }
 
-async function materializeGuardedResponse(response: Response): Promise<Response> {
-  const body = await response.arrayBuffer();
-  return new Response(body, {
-    status: response.status,
-    statusText: response.statusText,
-    headers: response.headers,
+function formatDiscordGatewayCloseReason(reason: Buffer): string {
+  if (!reason.length) {
+    return "<empty>";
+  }
+  const text = reason.toString("utf8").replaceAll(/\s+/g, " ").trim();
+  if (!text) {
+    return `<${reason.length} bytes>`;
+  }
+  return truncateWithMarker(text, DISCORD_GATEWAY_CLOSE_REASON_LOG_MAX_CHARS, {
+    marker: "...",
+    reserve: 0,
+    trimEnd: false,
   });
 }
 
-function assignCarbonGatewayClient(
-  plugin: carbonGateway.GatewayPlugin,
-  client: Parameters<carbonGateway.GatewayPlugin["registerClient"]>[0],
-): void {
-  (plugin as unknown as CarbonGatewayRegistrationState).client = client;
+function formatDiscordGatewayTransportErrorLog(params: {
+  flowId: string;
+  error: DiscordGatewayTransportErrorDetails;
+}): string {
+  const details = [
+    `flow=${params.flowId}`,
+    params.error.name ? `name=${params.error.name}` : undefined,
+    params.error.code ? `code=${params.error.code}` : undefined,
+    typeof params.error.closeCode === "number" ? `closeCode=${params.error.closeCode}` : undefined,
+    typeof params.error.statusCode === "number"
+      ? `statusCode=${params.error.statusCode}`
+      : undefined,
+    `message=${params.error.message}`,
+  ].filter(Boolean);
+  return `discord: gateway websocket error ${details.join(" ")}`;
 }
 
-function hasCarbonGatewaySocketStarted(plugin: carbonGateway.GatewayPlugin): boolean {
-  const state = plugin as unknown as CarbonGatewayRegistrationState;
-  return state.ws != null || state.isConnecting === true;
-}
-
-type ResolveDiscordGatewayIntentsParams =
-  | import("openclaw/plugin-sdk/config-types").DiscordIntentsConfig
-  | {
-      intentsConfig?: import("openclaw/plugin-sdk/config-types").DiscordIntentsConfig;
-      voiceEnabled?: boolean;
-    };
-
-function isGatewayIntentsResolverOptions(
-  value: ResolveDiscordGatewayIntentsParams | undefined,
-): value is Exclude<ResolveDiscordGatewayIntentsParams, undefined> & {
-  intentsConfig?: import("openclaw/plugin-sdk/config-types").DiscordIntentsConfig;
+type ResolveDiscordGatewayIntentsParams = {
+  intentsConfig?: import("openclaw/plugin-sdk/config-contracts").DiscordIntentsConfig;
   voiceEnabled?: boolean;
-} {
-  return Boolean(value && ("intentsConfig" in value || "voiceEnabled" in value));
-}
+};
 
 export function resolveDiscordGatewayIntents(params?: ResolveDiscordGatewayIntentsParams): number {
-  const intentsConfig = isGatewayIntentsResolverOptions(params) ? params.intentsConfig : params;
-  const voiceEnabled = isGatewayIntentsResolverOptions(params) ? params.voiceEnabled : undefined;
-  const voiceStatesEnabled = intentsConfig?.voiceStates ?? voiceEnabled ?? true;
+  const intentsConfig = params?.intentsConfig;
+  const voiceEnabled = params?.voiceEnabled;
+  const voiceStatesEnabled = intentsConfig?.voiceStates ?? voiceEnabled ?? false;
   let intents =
-    carbonGateway.GatewayIntents.Guilds |
-    carbonGateway.GatewayIntents.GuildMessages |
-    carbonGateway.GatewayIntents.MessageContent |
-    carbonGateway.GatewayIntents.DirectMessages |
-    carbonGateway.GatewayIntents.GuildMessageReactions |
-    carbonGateway.GatewayIntents.DirectMessageReactions;
+    discordGateway.GatewayIntents.Guilds |
+    discordGateway.GatewayIntents.GuildExpressions |
+    discordGateway.GatewayIntents.GuildMessages |
+    discordGateway.GatewayIntents.DirectMessages |
+    discordGateway.GatewayIntents.GuildMessageReactions |
+    discordGateway.GatewayIntents.DirectMessageReactions;
+  if (intentsConfig?.messageContent !== false) {
+    intents |= discordGateway.GatewayIntents.MessageContent;
+  }
   if (voiceStatesEnabled) {
-    intents |= carbonGateway.GatewayIntents.GuildVoiceStates;
+    intents |= discordGateway.GatewayIntents.GuildVoiceStates;
   }
   if (intentsConfig?.presence) {
-    intents |= carbonGateway.GatewayIntents.GuildPresences;
+    intents |= discordGateway.GatewayIntents.GuildPresences;
   }
   if (intentsConfig?.guildMembers) {
-    intents |= carbonGateway.GatewayIntents.GuildMembers;
+    intents |= discordGateway.GatewayIntents.GuildMembers;
   }
   return intents;
 }
 
-function normalizeGatewayInfoTimeoutMs(value: unknown): number | undefined {
-  const numeric =
-    typeof value === "number" ? value : typeof value === "string" ? Number(value) : Number.NaN;
-  if (!Number.isFinite(numeric) || numeric <= 0) {
-    return undefined;
-  }
-  return Math.min(Math.floor(numeric), MAX_DISCORD_GATEWAY_INFO_TIMEOUT_MS);
-}
-
-export function resolveDiscordGatewayInfoTimeoutMs(params?: {
-  configuredTimeoutMs?: number;
-  env?: NodeJS.ProcessEnv;
-}): number {
-  return (
-    normalizeGatewayInfoTimeoutMs(params?.configuredTimeoutMs) ??
-    normalizeGatewayInfoTimeoutMs(params?.env?.[DISCORD_GATEWAY_INFO_TIMEOUT_ENV]) ??
-    DEFAULT_DISCORD_GATEWAY_INFO_TIMEOUT_MS
-  );
-}
-
-function summarizeGatewayResponseBody(body: string): string {
-  const normalized = body.trim().replace(/\s+/g, " ");
-  if (!normalized) {
-    return "<empty>";
-  }
-  return normalized.slice(0, 240);
-}
-
-function isTransientDiscordGatewayResponse(status: number, body: string): boolean {
-  if (status >= 500) {
-    return true;
-  }
-  const normalized = normalizeLowercaseStringOrEmpty(body);
-  return (
-    normalized.includes("upstream connect error") ||
-    normalized.includes("disconnect/reset before headers") ||
-    normalized.includes("reset reason:")
-  );
-}
-
-function createGatewayMetadataError(params: {
-  detail: string;
-  transient: boolean;
-  cause?: unknown;
-}): Error {
-  const error = new Error(
-    params.transient
-      ? "Failed to get gateway information from Discord: fetch failed"
-      : `Failed to get gateway information from Discord: ${params.detail}`,
-    {
-      cause: params.cause ?? (params.transient ? new Error(params.detail) : undefined),
-    },
-  ) as DiscordGatewayMetadataError;
-  Object.defineProperty(error, "transient", {
-    value: params.transient,
-    enumerable: false,
+export function createDiscordGatewayPlugin(params: {
+  discordConfig: DiscordAccountConfig;
+  runtime: RuntimeEnv;
+}): discordGateway.GatewayPlugin {
+  const intents = resolveDiscordGatewayIntents({
+    intentsConfig: params.discordConfig?.intents,
+    voiceEnabled: resolveDiscordVoiceEnabled(params.discordConfig?.voice),
   });
-  return error;
-}
-
-function isTransientGatewayMetadataError(error: unknown): boolean {
-  return Boolean((error as DiscordGatewayMetadataError | undefined)?.transient);
-}
-
-function createDefaultGatewayInfo(): APIGatewayBotInfo {
-  return {
-    url: DEFAULT_DISCORD_GATEWAY_URL,
-    shards: 1,
-    session_start_limit: {
-      total: 1,
-      remaining: 1,
-      reset_after: 0,
-      max_concurrency: 1,
-    },
-  };
-}
-
-async function fetchDiscordGatewayInfo(params: {
-  token: string;
-  fetchImpl: DiscordGatewayFetch;
-  fetchInit?: DiscordGatewayFetchInit;
-}): Promise<APIGatewayBotInfo> {
-  let response: DiscordGatewayMetadataResponse;
-  try {
-    response = await params.fetchImpl(DISCORD_GATEWAY_BOT_URL, {
-      ...params.fetchInit,
-      headers: {
-        ...params.fetchInit?.headers,
-        Authorization: `Bot ${params.token}`,
-      },
-    });
-  } catch (error) {
-    throw createGatewayMetadataError({
-      detail: formatErrorMessage(error),
-      transient: true,
-      cause: error,
-    });
-  }
-
-  let body: string;
-  try {
-    body = await response.text();
-  } catch (error) {
-    throw createGatewayMetadataError({
-      detail: formatErrorMessage(error),
-      transient: true,
-      cause: error,
-    });
-  }
-  const summary = summarizeGatewayResponseBody(body);
-  const transient = isTransientDiscordGatewayResponse(response.status, body);
-
-  if (!response.ok) {
-    throw createGatewayMetadataError({
-      detail: `Discord API /gateway/bot failed (${response.status}): ${summary}`,
-      transient,
-    });
-  }
-
-  try {
-    const parsed = JSON.parse(body) as Partial<APIGatewayBotInfo>;
-    return {
-      ...parsed,
-      url:
-        typeof parsed.url === "string" && parsed.url.trim()
-          ? parsed.url
-          : DEFAULT_DISCORD_GATEWAY_URL,
-    } as APIGatewayBotInfo;
-  } catch (error) {
-    throw createGatewayMetadataError({
-      detail: `Discord API /gateway/bot returned invalid JSON: ${summary}`,
-      transient,
-      cause: error,
-    });
-  }
-}
-
-async function fetchDiscordGatewayInfoWithTimeout(params: {
-  token: string;
-  fetchImpl: DiscordGatewayFetch;
-  fetchInit?: DiscordGatewayFetchInit;
-  timeoutMs?: number;
-}): Promise<APIGatewayBotInfo> {
-  const timeoutMs = Math.max(1, params.timeoutMs ?? DEFAULT_DISCORD_GATEWAY_INFO_TIMEOUT_MS);
-  const abortController = new AbortController();
-  let timeoutId: ReturnType<typeof setTimeout> | undefined;
-  const timeoutPromise = new Promise<never>((_, reject) => {
-    timeoutId = setTimeout(() => {
-      abortController.abort();
-      reject(
-        createGatewayMetadataError({
-          detail: `Discord API /gateway/bot timed out after ${timeoutMs}ms`,
-          transient: true,
-          cause: new Error("gateway metadata timeout"),
-        }),
-      );
-    }, timeoutMs);
-    timeoutId.unref?.();
+  const proxy = resolveEffectiveDebugProxyUrl(params.discordConfig?.proxy);
+  const debugProxySettings = resolveDebugProxySettings();
+  const gatewayInfoTimeoutMs = resolveDiscordGatewayInfoTimeoutMs({
+    env: process.env,
   });
+  const endpointRuntime = getDiscordEndpointRuntime();
+  const endpoint = endpointRuntime
+    ? {
+        gatewayBotUrl: endpointRuntime.descriptor.gatewayBotUrl,
+        gatewayOrigin: endpointRuntime.descriptor.gatewayOrigin,
+        fetch: endpointRuntime.fetch,
+      }
+    : undefined;
+  const endpointGatewayUrl = endpoint ? new URL(endpoint.gatewayOrigin) : undefined;
+  let fetchImpl = createDiscordGatewayMetadataFetch(
+    debugProxySettings.enabled,
+    endpoint ? { endpoint } : undefined,
+  );
+  let wsAgent: DiscordGatewayWebSocketAgent | undefined =
+    endpointGatewayUrl?.protocol === "ws:"
+      ? undefined
+      : new HttpsAgent({
+          lookup: endpointGatewayUrl
+            ? createDiscordEndpointDnsLookup(endpointGatewayUrl.hostname)
+            : discordDnsLookup,
+        });
 
-  try {
-    return await Promise.race([
-      fetchDiscordGatewayInfo({
-        token: params.token,
-        fetchImpl: params.fetchImpl,
-        fetchInit: {
-          ...params.fetchInit,
-          signal: abortController.signal,
-        },
-      }),
-      timeoutPromise,
-    ]);
-  } finally {
-    if (timeoutId) {
-      clearTimeout(timeoutId);
+  if (proxy && !endpoint) {
+    try {
+      validateDiscordProxyUrl(proxy);
+      wsAgent = createNodeProxyAgent({ mode: "explicit", proxyUrl: proxy, protocol: "https" });
+      fetchImpl = createDiscordGatewayMetadataFetch(debugProxySettings.enabled, {
+        proxyUrl: proxy,
+      });
+      params.runtime.log?.("discord: gateway proxy enabled");
+    } catch (err) {
+      params.runtime.error?.(danger(`discord: invalid gateway proxy: ${String(err)}`));
+      fetchImpl = (input, init) =>
+        fetchDiscordGatewayMetadataGuarded(input, init, { capture: false });
     }
   }
-}
+  const { runtime } = params;
 
-function resolveGatewayInfoWithFallback(params: { runtime?: RuntimeEnv; error: unknown }): {
-  info: APIGatewayBotInfo;
-  usedFallback: boolean;
-} {
-  if (!isTransientGatewayMetadataError(params.error)) {
-    throw params.error;
-  }
-  const message = formatErrorMessage(params.error);
-  const now = Date.now();
-  if (params.runtime) {
-    const previous = gatewayMetadataFallbackLogLastAt.get(params.runtime);
-    if (
-      previous === undefined ||
-      now - previous >= DISCORD_GATEWAY_METADATA_FALLBACK_LOG_INTERVAL_MS
-    ) {
-      params.runtime.log?.(
-        `discord: gateway metadata lookup failed transiently; using default gateway url (${message})`,
-      );
-      gatewayMetadataFallbackLogLastAt.set(params.runtime, now);
-    }
-  }
-  return {
-    info: createDefaultGatewayInfo(),
-    usedFallback: true,
-  };
-}
-
-function createGatewayPlugin(params: {
-  options: {
-    reconnect: { maxAttempts: number };
-    intents: number;
-    autoInteractions: boolean;
-  };
-  gatewayInfoTimeoutMs: number;
-  fetchImpl: DiscordGatewayFetch;
-  fetchInit?: DiscordGatewayFetchInit;
-  wsAgent?: InstanceType<typeof httpsProxyAgent.HttpsProxyAgent<string>>;
-  runtime?: RuntimeEnv;
-  testing?: {
-    registerClient?: (
-      plugin: carbonGateway.GatewayPlugin,
-      client: Parameters<carbonGateway.GatewayPlugin["registerClient"]>[0],
-    ) => Promise<void>;
-    webSocketCtor?: DiscordGatewayWebSocketCtor;
-  };
-}): carbonGateway.GatewayPlugin {
-  class SafeGatewayPlugin extends carbonGateway.GatewayPlugin {
+  class OpenClawGatewayPlugin extends discordGateway.GatewayPlugin {
     private gatewayInfoUsedFallback = false;
 
     constructor() {
-      super(params.options);
+      super({ intents });
     }
 
-    public override connect(resume = false): void {
-      // Guard against stale heartbeat timers from the @buape/carbon
-      // firstHeartbeatTimeout race (openclaw/openclaw#65009, #64011, #63387).
-      // Parent connect() only calls stopHeartbeat() when isConnecting=false.
-      // If isConnecting=true it returns early — leaving a stale setInterval
-      // that fires with a closed reconnectCallback and crashes the process.
-      if (this.heartbeatInterval !== undefined) {
-        clearInterval(this.heartbeatInterval);
-        this.heartbeatInterval = undefined;
-      }
-      if (this.firstHeartbeatTimeout !== undefined) {
-        clearTimeout(this.firstHeartbeatTimeout);
-        this.firstHeartbeatTimeout = undefined;
-      }
-      super.connect(resume);
-    }
-
-    override registerClient(client: Parameters<carbonGateway.GatewayPlugin["registerClient"]>[0]) {
+    override registerClient(client: DiscordGatewayClient) {
       const registration = this.registerClientInternal(client);
-      // Carbon 0.16 invokes async plugin hooks from Client construction without
-      // awaiting them. Mark the promise handled immediately, then let OpenClaw
-      // startup await the original promise explicitly.
+      // Client construction starts plugin hooks without awaiting them. Mark the
+      // promise handled immediately, then let startup await the original promise.
       registration.catch(() => {});
       registrationPromises.set(this, registration);
       return registration;
     }
 
-    private async registerClientInternal(
-      client: Parameters<carbonGateway.GatewayPlugin["registerClient"]>[0],
-    ) {
-      // Carbon's Client constructor does not await plugin registerClient().
-      // Match Carbon's own GatewayPlugin ordering by publishing the client
-      // reference before our metadata fetch can yield, so an external
-      // connect()->identify() cannot silently drop IDENTIFY (#52372).
-      assignCarbonGatewayClient(this, client);
+    private async registerClientInternal(client: DiscordGatewayClient) {
+      // Publish the client reference before the metadata fetch can yield, so an external
+      // connect()->identify() cannot silently drop IDENTIFY.
+      this.client = client;
 
       if (!this.gatewayInfo || this.gatewayInfoUsedFallback) {
         const resolved = await fetchDiscordGatewayInfoWithTimeout({
           token: client.options.token,
-          fetchImpl: params.fetchImpl,
-          fetchInit: params.fetchInit,
-          timeoutMs: params.gatewayInfoTimeoutMs,
+          ...(endpoint ? { gatewayBotUrl: endpoint.gatewayBotUrl } : {}),
+          fetchImpl,
+          timeoutMs: gatewayInfoTimeoutMs,
         })
           .then((info) => ({
             info,
             usedFallback: false,
           }))
-          .catch((error) => resolveGatewayInfoWithFallback({ runtime: params.runtime, error }));
+          .catch((error: unknown) => {
+            if (endpoint) {
+              throw error;
+            }
+            return resolveGatewayInfoWithFallback({ runtime, error });
+          });
         this.gatewayInfo = resolved.info;
         this.gatewayInfoUsedFallback = resolved.usedFallback;
       }
-      if (params.testing?.registerClient) {
-        await params.testing.registerClient(this, client);
-        return;
-      }
       // If the lifecycle timeout already started a socket while metadata was
-      // loading, do not call Carbon's registerClient() again; it would close
-      // that socket and open another one. Carbon stores these as runtime fields
-      // even though they are protected/private in the .d.ts.
-      if (hasCarbonGatewaySocketStarted(this)) {
+      // loading, do not register again; it would close that socket and open another one.
+      if (this.ws != null || this.isConnecting) {
         return;
       }
       return super.registerClient(client);
     }
 
     override createWebSocket(url: string) {
-      if (!url) {
-        throw new Error("Gateway URL is required");
-      }
+      assertDiscordEndpointGatewayUrl(url, endpoint?.gatewayOrigin);
       const wsFlowId = randomUUID();
       // Avoid Node's undici-backed global WebSocket here. We have seen late
       // close-path crashes during Discord gateway teardown; the ws transport is
       // already our proxy path and behaves predictably for lifecycle cleanup.
-      const WebSocketCtor = params.testing?.webSocketCtor ?? ws.default;
-      const socket = new WebSocketCtor(url, {
-        handshakeTimeout: DISCORD_GATEWAY_HANDSHAKE_TIMEOUT_MS,
-        ...(params.wsAgent ? { agent: params.wsAgent } : {}),
+      const socket = new WebSocket(url, {
+        ...discordGateway.DISCORD_GATEWAY_WS_CLIENT_OPTIONS,
+        ...(wsAgent ? { agent: wsAgent } : {}),
       });
+      let lastTransportError: DiscordGatewayTransportErrorDetails | undefined;
       const emitTransportActivity = () => {
-        if ((this as unknown as { ws?: unknown }).ws !== socket) {
+        if (this.ws !== socket) {
           return;
         }
         this.emitter.emit(DISCORD_GATEWAY_TRANSPORT_ACTIVITY_EVENT, { at: Date.now() });
       };
-      captureWsEvent({
-        url,
-        direction: "local",
-        kind: "ws-open",
-        flowId: wsFlowId,
-        meta: { subsystem: "discord-gateway" },
-      });
-      socket.on?.("message", (data: unknown) => {
-        emitTransportActivity();
-        captureWsEvent({
+      // Finalization retains capture failures; observe Promises returned by the SDK view.
+      const captureEvent = (
+        event: () => Omit<Parameters<typeof captureWsEventAsync>[0], "url" | "flowId" | "meta">,
+      ) => {
+        void captureWsEventAsync({
           url,
+          ...event(),
+          flowId: wsFlowId,
+          meta: { subsystem: "discord-gateway" },
+        }).catch(() => {});
+      };
+      captureEvent(() => ({ direction: "local", kind: "ws-open" }));
+      socket.on("message", (data: unknown) => {
+        emitTransportActivity();
+        captureEvent(() => ({
           direction: "inbound",
           kind: "ws-frame",
-          flowId: wsFlowId,
           payload: Buffer.isBuffer(data) ? data : Buffer.from(String(data)),
-          meta: { subsystem: "discord-gateway" },
-        });
+        }));
       });
-      socket.on?.("close", (code: number, reason: Buffer) => {
-        captureWsEvent({
-          url,
+      socket.on("close", (code: number, closeReason: Buffer) => {
+        captureEvent(() => ({
           direction: "local",
           kind: "ws-close",
-          flowId: wsFlowId,
           closeCode: code,
-          payload: reason,
-          meta: { subsystem: "discord-gateway" },
-        });
+          payload: closeReason,
+        }));
+        if (
+          (code !== 1000 && code !== 1001) ||
+          closeReason.length > 0 ||
+          lastTransportError !== undefined
+        ) {
+          runtime.log?.(
+            warn(
+              `discord: gateway websocket closed ${[
+                `flow=${wsFlowId}`,
+                `code=${code}`,
+                `reasonBytes=${closeReason.length}`,
+                `reason=${formatDiscordGatewayCloseReason(closeReason)}`,
+                lastTransportError?.code ? `lastErrorCode=${lastTransportError.code}` : undefined,
+                lastTransportError?.message ? `lastError=${lastTransportError.message}` : undefined,
+                code === DISCORD_GATEWAY_POLICY_VIOLATION_CLOSE_CODE ||
+                lastTransportError?.code === DISCORD_GATEWAY_WS_RECEIVER_LIMIT_CODE
+                  ? "hint=possible ws receiver buffered-parts limit"
+                  : undefined,
+              ]
+                .filter(Boolean)
+                .join(" ")}`,
+            ),
+          );
+        }
       });
-      socket.on?.("error", (error: Error) => {
-        captureWsEvent({
-          url,
+      socket.on("error", (error: Error) => {
+        lastTransportError = describeDiscordGatewayTransportError(error);
+        captureEvent(() => ({
           direction: "local",
           kind: "error",
-          flowId: wsFlowId,
           errorText: error.message,
-          meta: { subsystem: "discord-gateway" },
-        });
+        }));
+        runtime.log?.(
+          warn(
+            formatDiscordGatewayTransportErrorLog({ flowId: wsFlowId, error: lastTransportError }),
+          ),
+        );
       });
-      if ("binaryType" in socket) {
-        try {
-          socket.binaryType = "arraybuffer";
-        } catch {
-          // Ignore runtimes that expose a readonly binaryType.
-        }
-      }
+      socket.binaryType = "arraybuffer";
       return socket;
     }
   }
 
-  return new SafeGatewayPlugin();
+  return new OpenClawGatewayPlugin();
 }
 
-async function fetchDiscordGatewayMetadataDirect(
-  input: string,
-  init?: DiscordGatewayFetchInit,
-  capture?: false | { flowId: string; meta: Record<string, unknown> },
-): Promise<Response> {
-  const guarded = await fetchWithSsrFGuard({
-    url: resolveFetchInputUrl(input),
-    init: init as RequestInit,
-    policy: { allowedHostnames: [DISCORD_API_HOST] },
-    capture: false,
-    auditContext: "discord.gateway.metadata",
-  });
-  let response: Response;
-  try {
-    response = await materializeGuardedResponse(guarded.response);
-  } finally {
-    await guarded.release();
+function createDiscordGatewayMetadataFetch(
+  debugCaptureEnabled: boolean,
+  transport?: { endpoint?: DiscordGatewayEndpoint; proxyUrl?: string },
+): DiscordGatewayFetch {
+  const endpoint = transport?.endpoint;
+  if (endpoint) {
+    return (input, init) => {
+      const signal = init?.signal instanceof AbortSignal ? init.signal : undefined;
+      return endpoint.fetch(input, {
+        ...(init?.headers ? { headers: init.headers } : {}),
+        ...(signal ? { signal } : {}),
+      });
+    };
   }
-  if (capture) {
-    captureHttpExchange({
-      url: input,
-      method: (init?.method as string | undefined) ?? "GET",
-      requestHeaders: init?.headers as Headers | Record<string, string> | undefined,
-      requestBody: (init as RequestInit & { body?: BodyInit | null })?.body ?? null,
-      response,
-      flowId: capture.flowId,
-      meta: capture.meta,
+  return (input, init) =>
+    fetchDiscordGatewayMetadataGuarded(input, init, {
+      ...(debugCaptureEnabled
+        ? {}
+        : {
+            capture: {
+              flowId: randomUUID(),
+              meta: { subsystem: "discord-gateway-metadata" },
+            },
+          }),
+      ...(transport?.proxyUrl ? { proxyUrl: transport.proxyUrl } : {}),
     });
-  }
-  return response;
 }
 
 export function waitForDiscordGatewayPluginRegistration(
@@ -526,110 +350,5 @@ export function waitForDiscordGatewayPluginRegistration(
   if (typeof plugin !== "object" || plugin === null) {
     return undefined;
   }
-  return registrationPromises.get(plugin as carbonGateway.GatewayPlugin);
-}
-
-export function createDiscordGatewayPlugin(params: {
-  discordConfig: DiscordAccountConfig;
-  runtime: RuntimeEnv;
-  __testing?: {
-    HttpsProxyAgentCtor?: typeof httpsProxyAgent.HttpsProxyAgent;
-    webSocketCtor?: DiscordGatewayWebSocketCtor;
-    registerClient?: (
-      plugin: carbonGateway.GatewayPlugin,
-      client: Parameters<carbonGateway.GatewayPlugin["registerClient"]>[0],
-    ) => Promise<void>;
-  };
-}): carbonGateway.GatewayPlugin {
-  const intents = resolveDiscordGatewayIntents({
-    intentsConfig: params.discordConfig?.intents,
-    voiceEnabled: params.discordConfig?.voice?.enabled !== false,
-  });
-  const proxy = resolveEffectiveDebugProxyUrl(params.discordConfig?.proxy);
-  const debugProxySettings = resolveDebugProxySettings();
-  const gatewayInfoTimeoutMs = resolveDiscordGatewayInfoTimeoutMs({
-    configuredTimeoutMs: params.discordConfig?.gatewayInfoTimeoutMs,
-    env: process.env,
-  });
-  const options = {
-    reconnect: { maxAttempts: 50 },
-    intents,
-    // OpenClaw registers its own async interaction listener. Carbon's default
-    // InteractionEventListener awaits the full handler on the critical event lane.
-    autoInteractions: false,
-  };
-
-  if (!proxy) {
-    return createGatewayPlugin({
-      options,
-      gatewayInfoTimeoutMs,
-      fetchImpl: async (input, init) => {
-        return await fetchDiscordGatewayMetadataDirect(
-          input,
-          init,
-          debugProxySettings.enabled
-            ? false
-            : {
-                flowId: randomUUID(),
-                meta: { subsystem: "discord-gateway-metadata" },
-              },
-        );
-      },
-      runtime: params.runtime,
-      testing: params.__testing
-        ? {
-            registerClient: params.__testing.registerClient,
-            webSocketCtor: params.__testing.webSocketCtor,
-          }
-        : undefined,
-    });
-  }
-
-  try {
-    validateDiscordProxyUrl(proxy);
-    const HttpsProxyAgentCtor =
-      params.__testing?.HttpsProxyAgentCtor ?? httpsProxyAgent.HttpsProxyAgent;
-    const wsAgent = new HttpsProxyAgentCtor<string>(proxy);
-
-    params.runtime.log?.("discord: gateway proxy enabled");
-
-    return createGatewayPlugin({
-      options,
-      gatewayInfoTimeoutMs,
-      fetchImpl: async (input, init) => {
-        return await fetchDiscordGatewayMetadataDirect(
-          input,
-          init,
-          debugProxySettings.enabled
-            ? false
-            : {
-                flowId: randomUUID(),
-                meta: { subsystem: "discord-gateway-metadata" },
-              },
-        );
-      },
-      wsAgent,
-      runtime: params.runtime,
-      testing: params.__testing
-        ? {
-            registerClient: params.__testing.registerClient,
-            webSocketCtor: params.__testing.webSocketCtor,
-          }
-        : undefined,
-    });
-  } catch (err) {
-    params.runtime.error?.(danger(`discord: invalid gateway proxy: ${String(err)}`));
-    return createGatewayPlugin({
-      options,
-      gatewayInfoTimeoutMs,
-      fetchImpl: (input, init) => fetchDiscordGatewayMetadataDirect(input, init, false),
-      runtime: params.runtime,
-      testing: params.__testing
-        ? {
-            registerClient: params.__testing.registerClient,
-            webSocketCtor: params.__testing.webSocketCtor,
-          }
-        : undefined,
-    });
-  }
+  return registrationPromises.get(plugin as discordGateway.GatewayPlugin);
 }

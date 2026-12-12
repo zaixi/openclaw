@@ -1,26 +1,12 @@
-import fs from "node:fs";
+import fsp from "node:fs/promises";
 import path from "node:path";
+import { writeExternalFileWithinRoot } from "../infra/fs-safe.js";
+import { isPathInside } from "../infra/path-guards.js";
 
-export type DiagnosticSupportBundleFile = {
-  path: string;
-  mediaType: string;
-  content: string;
-};
+export type DiagnosticSupportBundleFile = ReturnType<typeof jsonSupportBundleFile>;
 
-export type DiagnosticSupportBundleContent = {
-  path: string;
-  mediaType: string;
-  bytes: number;
-};
-
-export function supportBundleByteLength(content: string): number {
-  return Buffer.byteLength(content, "utf8");
-}
-
-export function jsonSupportBundleFile(
-  pathName: string,
-  value: unknown,
-): DiagnosticSupportBundleFile {
+/** Creates a JSON support-bundle file with a safe relative path. */
+export function jsonSupportBundleFile(pathName: string, value: unknown) {
   return {
     path: assertSafeBundleRelativePath(pathName),
     mediaType: "application/json",
@@ -28,6 +14,7 @@ export function jsonSupportBundleFile(
   };
 }
 
+/** Creates an NDJSON support-bundle file with a safe relative path. */
 export function jsonlSupportBundleFile(
   pathName: string,
   lines: readonly string[],
@@ -39,6 +26,7 @@ export function jsonlSupportBundleFile(
   };
 }
 
+/** Creates a UTF-8 text support-bundle file with a safe relative path. */
 export function textSupportBundleFile(
   pathName: string,
   content: string,
@@ -50,17 +38,16 @@ export function textSupportBundleFile(
   };
 }
 
-export function supportBundleContents(
-  files: readonly DiagnosticSupportBundleFile[],
-): DiagnosticSupportBundleContent[] {
+/** Summarizes support-bundle files for the bundle manifest. */
+export function supportBundleContents(files: readonly DiagnosticSupportBundleFile[]) {
   return files.map((file) => ({
     path: file.path,
     mediaType: file.mediaType,
-    bytes: supportBundleByteLength(file.content),
+    bytes: Buffer.byteLength(file.content, "utf8"),
   }));
 }
 
-export function assertSafeBundleRelativePath(pathName: string): string {
+function assertSafeBundleRelativePath(pathName: string): string {
   const normalized = pathName.replaceAll("\\", "/");
   if (
     !normalized ||
@@ -72,65 +59,41 @@ export function assertSafeBundleRelativePath(pathName: string): string {
   return normalized;
 }
 
-export function prepareSupportBundleDirectory(outputDir: string): void {
-  fs.mkdirSync(path.dirname(outputDir), { recursive: true, mode: 0o700 });
-  fs.mkdirSync(outputDir, { mode: 0o700 });
-}
-
-export function resolveSupportBundleFilePath(outputDir: string, pathName: string): string {
+function resolveSupportBundleFilePath(outputDir: string, pathName: string): string {
   const safePath = assertSafeBundleRelativePath(pathName);
   const resolvedBase = path.resolve(outputDir);
   const resolvedFile = path.resolve(resolvedBase, safePath);
-  const relative = path.relative(resolvedBase, resolvedFile);
-  if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) {
+  // Re-check after path.resolve so crafted relative paths cannot escape the output directory.
+  if (resolvedFile === resolvedBase || !isPathInside(resolvedBase, resolvedFile)) {
     throw new Error(`Bundle file path escaped output directory: ${pathName}`);
   }
   return resolvedFile;
 }
 
-export function writeSupportBundleFile(outputDir: string, file: DiagnosticSupportBundleFile): void {
-  const filePath = resolveSupportBundleFilePath(outputDir, file.path);
-  fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
-  fs.writeFileSync(filePath, file.content, {
-    encoding: "utf8",
-    flag: "wx",
-    mode: 0o600,
-  });
-}
-
-export function copySupportBundleFile(params: {
-  outputDir: string;
-  sourceFile: string;
-  path: string;
-}): DiagnosticSupportBundleContent {
-  const outputPath = resolveSupportBundleFilePath(params.outputDir, params.path);
-  fs.mkdirSync(path.dirname(outputPath), { recursive: true, mode: 0o700 });
-  fs.copyFileSync(params.sourceFile, outputPath, fs.constants.COPYFILE_EXCL);
-  fs.chmodSync(outputPath, 0o600);
-  const stat = fs.statSync(outputPath);
-  return {
-    path: assertSafeBundleRelativePath(params.path),
-    mediaType: "application/x-ndjson",
-    bytes: stat.size,
-  };
-}
-
-export function writeSupportBundleDirectory(params: {
+/** Writes support-bundle files to a new private directory. */
+export async function writeSupportBundleDirectory(params: {
   outputDir: string;
   files: readonly DiagnosticSupportBundleFile[];
-}): DiagnosticSupportBundleContent[] {
-  prepareSupportBundleDirectory(params.outputDir);
+}) {
+  await fsp.mkdir(path.dirname(params.outputDir), { recursive: true, mode: 0o700 });
+  await fsp.mkdir(params.outputDir, { mode: 0o700 });
   for (const file of params.files) {
-    writeSupportBundleFile(params.outputDir, file);
+    const filePath = resolveSupportBundleFilePath(params.outputDir, file.path);
+    await fsp.mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 });
+    await fsp.writeFile(filePath, file.content, {
+      encoding: "utf8",
+      flag: "wx",
+      mode: 0o600,
+    });
   }
   return supportBundleContents(params.files);
 }
 
+/** Writes support-bundle files to a private zip archive and returns the published path and byte size. */
 export async function writeSupportBundleZip(params: {
   outputPath: string;
   files: readonly DiagnosticSupportBundleFile[];
-  compressionLevel?: number;
-}): Promise<number> {
+}): Promise<{ path: string; bytes: number }> {
   const { default: JSZip } = await import("jszip");
   const zip = new JSZip();
   for (const file of params.files) {
@@ -139,9 +102,20 @@ export async function writeSupportBundleZip(params: {
   const buffer = await zip.generateAsync({
     type: "nodebuffer",
     compression: "DEFLATE",
-    compressionOptions: { level: params.compressionLevel ?? 6 },
+    compressionOptions: { level: 6 },
   });
-  fs.mkdirSync(path.dirname(params.outputPath), { recursive: true, mode: 0o700 });
-  fs.writeFileSync(params.outputPath, buffer, { mode: 0o600 });
-  return buffer.length;
+  const outputPath = path.resolve(params.outputPath);
+  await fsp.mkdir(path.dirname(outputPath), { recursive: true, mode: 0o700 });
+  // Publish through the staged sibling writer: a failed or interrupted write
+  // must never truncate a previously exported archive at the final path, and
+  // the atomic rename also replaces an overly permissive pre-existing mode.
+  const published = await writeExternalFileWithinRoot({
+    rootDir: path.dirname(outputPath),
+    path: path.basename(outputPath),
+    fallbackFileName: "openclaw-support.zip",
+    write: async (tempPath) => {
+      await fsp.writeFile(tempPath, buffer, { mode: 0o600 });
+    },
+  });
+  return { path: published.path, bytes: buffer.length };
 }

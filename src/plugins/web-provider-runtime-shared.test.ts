@@ -1,159 +1,196 @@
+import { createRequireRecord } from "openclaw/plugin-sdk/test-fixtures";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import type { PluginManifestRecord } from "./manifest-registry.js";
+import { createEmptyPluginRegistry } from "./registry-empty.js";
+import { withPluginRuntimeRegistryScope } from "./runtime/gateway-request-scope.js";
+import { withPluginRuntimeGenerationRegistryScope } from "./runtime/generation-state.js";
+import type { WebProviderRuntimeResolution } from "./web-provider-runtime-shared.js";
 
 const mocks = vi.hoisted(() => ({
-  isPluginRegistryLoadInFlight: vi.fn(() => false),
   loadOpenClawPlugins: vi.fn(),
-  resolveCompatibleRuntimePluginRegistry: vi.fn(),
-  resolvePluginRegistryLoadCacheKey: vi.fn((options: unknown) => JSON.stringify(options)),
-  resolveRuntimePluginRegistry: vi.fn(),
   getActivePluginRegistryWorkspaceDir: vi.fn(() => undefined),
-  buildPluginRuntimeLoadOptionsFromValues: vi.fn(
-    (_values: unknown, overrides?: Record<string, unknown>) => ({
-      ...overrides,
-    }),
-  ),
-  createPluginRuntimeLoaderLogger: vi.fn(() => ({
-    info: vi.fn(),
-    warn: vi.fn(),
-    error: vi.fn(),
-    debug: vi.fn(),
+  buildPluginRuntimeLoadOptions: vi.fn((values: unknown, overrides?: Record<string, unknown>) => ({
+    values,
+    ...overrides,
   })),
 }));
 
+// mock-isolation: Load calls are the observed boundary; no real plugin registers.
 vi.mock("./loader.js", () => ({
-  isPluginRegistryLoadInFlight: mocks.isPluginRegistryLoadInFlight,
   loadOpenClawPlugins: mocks.loadOpenClawPlugins,
-  resolveCompatibleRuntimePluginRegistry: mocks.resolveCompatibleRuntimePluginRegistry,
-  resolvePluginRegistryLoadCacheKey: mocks.resolvePluginRegistryLoadCacheKey,
-  resolveRuntimePluginRegistry: mocks.resolveRuntimePluginRegistry,
+  loadOpenClawPluginsAsync: vi.fn(),
 }));
 
+// mock-isolation: No process-global registry participates in lookup selection.
 vi.mock("./runtime.js", () => ({
   getActivePluginRegistryWorkspaceDir: mocks.getActivePluginRegistryWorkspaceDir,
 }));
 
-vi.mock("./runtime/load-context.js", () => ({
-  buildPluginRuntimeLoadOptionsFromValues: mocks.buildPluginRuntimeLoadOptionsFromValues,
-  createPluginRuntimeLoaderLogger: mocks.createPluginRuntimeLoaderLogger,
+vi.mock("./runtime/load-context.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./runtime/load-context.js")>()),
+  buildPluginRuntimeLoadOptions: mocks.buildPluginRuntimeLoadOptions,
 }));
 
 let resolvePluginWebProviders: typeof import("./web-provider-runtime-shared.js").resolvePluginWebProviders;
-let resolveRuntimeWebProviders: typeof import("./web-provider-runtime-shared.js").resolveRuntimeWebProviders;
+
+const requireRecord = createRequireRecord("record", "expected-non-array-record");
+
+function resolution(
+  overrides: Partial<WebProviderRuntimeResolution<string>> &
+    Pick<WebProviderRuntimeResolution<string>, "mapRegistryProviders">,
+): WebProviderRuntimeResolution<string> {
+  return {
+    resolveBundledResolutionConfig: ({ manifestRecords }) => ({
+      config: {},
+      activationSourceConfig: {},
+      autoEnabledReasons: {},
+      manifestRecords,
+    }),
+    resolveCandidatePluginIds: () => ["brave"],
+    ...overrides,
+  };
+}
 
 describe("web-provider-runtime-shared", () => {
   beforeAll(async () => {
-    ({ resolvePluginWebProviders, resolveRuntimeWebProviders } =
-      await import("./web-provider-runtime-shared.js"));
+    ({ resolvePluginWebProviders } = await import("./web-provider-runtime-shared.js"));
   });
 
   beforeEach(() => {
-    mocks.isPluginRegistryLoadInFlight.mockReset();
-    mocks.isPluginRegistryLoadInFlight.mockReturnValue(false);
     mocks.loadOpenClawPlugins.mockReset();
-    mocks.resolveCompatibleRuntimePluginRegistry.mockReset();
-    mocks.resolvePluginRegistryLoadCacheKey.mockReset();
-    mocks.resolvePluginRegistryLoadCacheKey.mockImplementation((options: unknown) =>
-      JSON.stringify(options),
-    );
-    mocks.resolveRuntimePluginRegistry.mockReset();
-    mocks.getActivePluginRegistryWorkspaceDir.mockReset();
-    mocks.getActivePluginRegistryWorkspaceDir.mockReturnValue(undefined);
-    mocks.buildPluginRuntimeLoadOptionsFromValues.mockReset();
-    mocks.buildPluginRuntimeLoadOptionsFromValues.mockImplementation(
-      (_values: unknown, overrides?: Record<string, unknown>) => ({
-        ...overrides,
-      }),
-    );
+    mocks.buildPluginRuntimeLoadOptions.mockClear();
   });
 
-  it("preserves explicit empty scopes in runtime-compatible web provider loads", () => {
-    const mapRegistryProviders = vi.fn(() => []);
-    mocks.resolveCompatibleRuntimePluginRegistry.mockReturnValue({} as never);
+  it.each([undefined, ["external-search"]])(
+    "answers from the turn's generation with candidates %j and never loads plugins",
+    (candidates) => {
+      const registry = createEmptyPluginRegistry();
+      const requestRegistry = createEmptyPluginRegistry();
+      const mapRegistryProviders = vi.fn(() => []);
 
-    resolvePluginWebProviders(
+      const result = withPluginRuntimeRegistryScope(requestRegistry, () =>
+        withPluginRuntimeGenerationRegistryScope(registry, () =>
+          resolvePluginWebProviders(
+            { config: {} },
+            resolution({ resolveCandidatePluginIds: () => candidates, mapRegistryProviders }),
+          ),
+        ),
+      );
+
+      expect(result).toEqual([]);
+      expect(mapRegistryProviders).toHaveBeenCalledExactlyOnceWith({
+        registry,
+        onlyPluginIds: candidates,
+      });
+      expect(mocks.loadOpenClawPlugins).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    { owner: true, pluginId: "brave" },
+    { owner: false, pluginId: "other-search" },
+  ])(
+    "uses the Gateway request registry only when it owns the candidates (owner $owner)",
+    ({ owner, pluginId }) => {
+      const requestRegistry = createEmptyPluginRegistry();
+      requestRegistry.plugins.push({ id: pluginId, status: "loaded" } as never);
+      const loadedRegistry = createEmptyPluginRegistry();
+      mocks.loadOpenClawPlugins.mockReturnValue(loadedRegistry);
+      const mapRegistryProviders = vi.fn(() => []);
+
+      withPluginRuntimeRegistryScope(requestRegistry, () =>
+        resolvePluginWebProviders({ config: {} }, resolution({ mapRegistryProviders })),
+      );
+
+      expect(mapRegistryProviders).toHaveBeenCalledExactlyOnceWith({
+        registry: owner ? requestRegistry : loadedRegistry,
+        onlyPluginIds: ["brave"],
+      });
+      expect(mocks.loadOpenClawPlugins).toHaveBeenCalledTimes(owner ? 0 : 1);
+    },
+  );
+
+  it("loads only the candidate plugins when no generation is bound", () => {
+    const loadedRegistry = createEmptyPluginRegistry();
+    const config = { plugins: { entries: {} } };
+    const resolvedConfig = { plugins: { entries: { brave: { enabled: true } } } };
+    const manifestRecords: PluginManifestRecord[] = [];
+    const resolveCandidatePluginIds = vi.fn(() => ["brave"]);
+    const mapRegistryProviders = vi.fn(() => ["provider"]);
+    mocks.loadOpenClawPlugins.mockReturnValue(loadedRegistry);
+
+    const providers = resolvePluginWebProviders(
       {
-        config: {},
-        onlyPluginIds: [],
+        config,
+        env: { BRAVE_API_KEY: "key" },
+        onlyPluginIds: ["brave", "firecrawl"],
+        origin: "bundled",
+        sandboxed: true,
+        workspaceDir: "/workspace",
+        manifestRecords,
       },
-      {
+      resolution({
         resolveBundledResolutionConfig: () => ({
-          config: {},
-          activationSourceConfig: {},
-          autoEnabledReasons: {},
+          config: resolvedConfig,
+          activationSourceConfig: config,
+          autoEnabledReasons: { brave: ["env"] },
+          manifestRecords,
         }),
-        resolveCandidatePluginIds: () => [],
+        resolveCandidatePluginIds,
         mapRegistryProviders,
-      },
+      }),
     );
 
-    expect(mocks.resolveCompatibleRuntimePluginRegistry).toHaveBeenCalledWith(
-      expect.objectContaining({
-        onlyPluginIds: [],
-      }),
-    );
-    expect(mapRegistryProviders).toHaveBeenCalledWith(
-      expect.objectContaining({
-        onlyPluginIds: [],
-      }),
-    );
+    expect(providers).toEqual(["provider"]);
+    expect(resolveCandidatePluginIds).toHaveBeenCalledWith({
+      config,
+      workspaceDir: "/workspace",
+      env: { BRAVE_API_KEY: "key" },
+      onlyPluginIds: ["brave", "firecrawl"],
+      origin: "bundled",
+      sandboxed: true,
+      manifestRecords,
+    });
+    const loadOptions = requireRecord(mocks.loadOpenClawPlugins.mock.calls[0]?.[0]);
+    expect(loadOptions).toMatchObject({ cache: true, activate: false, onlyPluginIds: ["brave"] });
+    expect(requireRecord(loadOptions.values)).toMatchObject({
+      config: resolvedConfig,
+      manifestRegistry: { plugins: manifestRecords, diagnostics: [] },
+    });
+    expect(mapRegistryProviders).toHaveBeenCalledWith({
+      registry: loadedRegistry,
+      onlyPluginIds: ["brave"],
+    });
   });
 
-  it("preserves explicit empty scopes in direct runtime web provider resolution", () => {
-    const mapRegistryProviders = vi.fn(() => []);
-    mocks.resolveRuntimePluginRegistry.mockReturnValue({} as never);
+  it("serves setup reads from bundled public artifacts before loading plugins", () => {
+    const resolveBundledPublicArtifactProviders = vi.fn(() => ["artifact"]);
 
-    resolveRuntimeWebProviders(
-      {
-        config: {},
-        onlyPluginIds: [],
-      },
-      {
-        resolveBundledResolutionConfig: () => ({
-          config: {},
-          activationSourceConfig: {},
-          autoEnabledReasons: {},
-        }),
-        resolveCandidatePluginIds: () => [],
-        mapRegistryProviders,
-      },
+    const providers = resolvePluginWebProviders(
+      { config: {}, mode: "setup" },
+      resolution({ mapRegistryProviders: vi.fn(() => []), resolveBundledPublicArtifactProviders }),
     );
 
-    expect(mocks.resolveRuntimePluginRegistry).toHaveBeenCalledWith(
-      expect.objectContaining({
-        onlyPluginIds: [],
-      }),
-    );
-    expect(mapRegistryProviders).toHaveBeenCalledWith(
-      expect.objectContaining({
-        onlyPluginIds: [],
-      }),
-    );
+    expect(providers).toEqual(["artifact"]);
+    expect(mocks.loadOpenClawPlugins).not.toHaveBeenCalled();
   });
 
-  it("preserves explicit scopes when config is omitted in direct runtime resolution", () => {
-    const mapRegistryProviders = vi.fn(() => []);
-    mocks.resolveRuntimePluginRegistry.mockReturnValue({} as never);
+  it("caches a scoped setup load when artifacts do not cover the candidates", () => {
+    const loadedRegistry = createEmptyPluginRegistry();
+    const mapRegistryProviders = vi.fn(() => ["provider"]);
+    mocks.loadOpenClawPlugins.mockReturnValue(loadedRegistry);
 
-    resolveRuntimeWebProviders(
-      {
-        onlyPluginIds: ["alpha"],
-      },
-      {
-        resolveBundledResolutionConfig: () => ({
-          config: {},
-          activationSourceConfig: {},
-          autoEnabledReasons: {},
-        }),
-        resolveCandidatePluginIds: () => ["alpha"],
-        mapRegistryProviders,
-      },
+    const providers = resolvePluginWebProviders(
+      { config: {}, mode: "setup" },
+      resolution({ mapRegistryProviders, resolveBundledPublicArtifactProviders: () => null }),
     );
 
-    expect(mocks.resolveRuntimePluginRegistry).toHaveBeenCalledWith(undefined);
-    expect(mapRegistryProviders).toHaveBeenCalledWith(
-      expect.objectContaining({
-        onlyPluginIds: ["alpha"],
-      }),
-    );
+    expect(providers).toEqual(["provider"]);
+    const loadOptions = requireRecord(mocks.loadOpenClawPlugins.mock.calls[0]?.[0]);
+    expect(loadOptions).toMatchObject({ cache: true, onlyPluginIds: ["brave"] });
+    expect(mapRegistryProviders).toHaveBeenCalledWith({
+      registry: loadedRegistry,
+      onlyPluginIds: ["brave"],
+    });
   });
 });

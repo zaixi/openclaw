@@ -1,4 +1,3 @@
-export { auditDiscordChannelPermissions, collectDiscordAuditChannelIds } from "./src/audit.js";
 export { handleDiscordAction } from "./src/actions/runtime.js";
 export {
   isDiscordModerationAction,
@@ -14,90 +13,11 @@ export {
   readDiscordParentIdParam,
 } from "./src/actions/runtime.shared.js";
 export { discordMessageActions } from "./src/channel-actions.js";
+export { auditDiscordChannelPermissions, collectDiscordAuditChannelIds } from "./src/audit.js";
 export {
   listDiscordDirectoryGroupsLive,
   listDiscordDirectoryPeersLive,
 } from "./src/directory-live.js";
-export {
-  allowListMatches,
-  buildDiscordMediaPayload,
-  createDiscordMessageHandler,
-  createDiscordNativeCommand,
-  isDiscordGroupAllowedByPolicy,
-  monitorDiscordProvider,
-  normalizeDiscordAllowList,
-  normalizeDiscordSlug,
-  registerDiscordListener,
-  resolveDiscordChannelConfig,
-  resolveDiscordChannelConfigWithFallback,
-  resolveDiscordCommandAuthorized,
-  resolveDiscordGuildEntry,
-  resolveDiscordReplyTarget,
-  resolveDiscordShouldRequireMention,
-  resolveGroupDmAllow,
-  sanitizeDiscordThreadName,
-  shouldEmitDiscordReactionNotification,
-  type DiscordAllowList,
-  type DiscordChannelConfigResolved,
-  type DiscordGuildEntryResolved,
-  type DiscordMessageEvent,
-  type DiscordMessageHandler,
-  type MonitorDiscordOpts,
-} from "./src/monitor.js";
-export {
-  createDiscordGatewayPlugin,
-  resolveDiscordGatewayIntents,
-  waitForDiscordGatewayPluginRegistration,
-} from "./src/monitor/gateway-plugin.js";
-export {
-  clearGateways,
-  getGateway,
-  registerGateway,
-  unregisterGateway,
-} from "./src/monitor/gateway-registry.js";
-export {
-  clearPresences,
-  getPresence,
-  presenceCacheSize,
-  setPresence,
-} from "./src/monitor/presence-cache.js";
-export {
-  __testing,
-  autoBindSpawnedDiscordSubagent,
-  createNoopThreadBindingManager,
-  createThreadBindingManager,
-  formatThreadBindingDurationLabel,
-  getThreadBindingManager,
-  isRecentlyUnboundThreadWebhookMessage,
-  listThreadBindingsBySessionKey,
-  listThreadBindingsForAccount,
-  reconcileAcpThreadBindingsOnStartup,
-  resolveDiscordThreadBindingIdleTimeoutMs,
-  resolveDiscordThreadBindingMaxAgeMs,
-  resolveThreadBindingIdleTimeoutMs,
-  resolveThreadBindingInactivityExpiresAt,
-  resolveThreadBindingIntroText,
-  resolveThreadBindingMaxAgeExpiresAt,
-  resolveThreadBindingMaxAgeMs,
-  resolveThreadBindingPersona,
-  resolveThreadBindingPersonaFromRecord,
-  resolveThreadBindingsEnabled,
-  resolveThreadBindingThreadName,
-  setThreadBindingIdleTimeoutBySessionKey,
-  setThreadBindingMaxAgeBySessionKey,
-  unbindThreadBindingsBySessionKey,
-  type AcpThreadBindingReconciliationResult,
-  type ThreadBindingManager,
-  type ThreadBindingRecord,
-  type ThreadBindingTargetKind,
-} from "./src/monitor/thread-bindings.js";
-export {
-  DISCORD_ATTACHMENT_IDLE_TIMEOUT_MS,
-  DISCORD_ATTACHMENT_TOTAL_TIMEOUT_MS,
-  DISCORD_DEFAULT_INBOUND_WORKER_TIMEOUT_MS,
-  DISCORD_DEFAULT_LISTENER_TIMEOUT_MS,
-  mergeAbortSignals,
-} from "./src/monitor/timeouts.js";
 export {
   fetchDiscordApplicationId,
   fetchDiscordApplicationSummary,
@@ -114,6 +34,53 @@ export {
   type DiscordChannelResolution,
 } from "./src/resolve-channels.js";
 export { resolveDiscordUserAllowlist, type DiscordUserResolution } from "./src/resolve-users.js";
+export { setDiscordRuntime } from "./src/runtime.js";
+export {
+  allowListMatches,
+  isDiscordGroupAllowedByPolicy,
+  normalizeDiscordAllowList,
+  normalizeDiscordSlug,
+  resolveDiscordChannelConfig,
+  resolveDiscordChannelConfigWithFallback,
+  resolveDiscordCommandAuthorized,
+  resolveDiscordGuildEntry,
+  resolveDiscordShouldRequireMention,
+  resolveGroupDmAllow,
+  shouldEmitDiscordReactionNotification,
+  type DiscordAllowList,
+  type DiscordChannelConfigResolved,
+  type DiscordGuildEntryResolved,
+} from "./src/monitor/allow-list.js";
+export type { DiscordMessageEvent, DiscordMessageHandler } from "./src/monitor/listeners.js";
+export { registerDiscordListener } from "./src/monitor/listeners.js";
+
+export { createDiscordMessageHandler } from "./src/monitor/message-handler.js";
+export { createDiscordNativeCommand } from "./src/monitor/native-command.js";
+export { monitorDiscordProvider, type MonitorDiscordOpts } from "./src/monitor/provider.js";
+
+export { resolveDiscordReplyTarget, sanitizeDiscordThreadName } from "./src/monitor/threading.js";
+export {
+  createDiscordGatewayPlugin,
+  resolveDiscordGatewayIntents,
+  waitForDiscordGatewayPluginRegistration,
+} from "./src/monitor/gateway-plugin.js";
+export {
+  clearGateways,
+  getGateway,
+  registerGateway,
+  unregisterGateway,
+} from "./src/monitor/gateway-registry.js";
+export { clearPresences, getPresence, setPresence } from "./src/monitor/presence-cache.js";
+export {
+  DISCORD_ATTACHMENT_IDLE_TIMEOUT_MS,
+  DISCORD_ATTACHMENT_TOTAL_TIMEOUT_MS,
+  DISCORD_DEFAULT_INBOUND_WORKER_TIMEOUT_MS,
+  DISCORD_DEFAULT_LISTENER_TIMEOUT_MS,
+  isAbortError,
+  normalizeDiscordInboundWorkerTimeoutMs,
+  normalizeDiscordListenerTimeoutMs,
+  runDiscordTaskWithTimeout,
+} from "./src/monitor/timeouts.js";
 export {
   resolveDiscordOutboundSessionRoute,
   type ResolveDiscordOutboundSessionRouteParams,
@@ -193,4 +160,35 @@ export {
   registerBuiltDiscordComponentMessage,
   sendDiscordComponentMessage,
 } from "./src/send.components.js";
-export { setDiscordRuntime } from "./src/runtime.js";
+export {
+  autoBindSpawnedDiscordSubagent,
+  createNoopThreadBindingManager,
+  createThreadBindingManager,
+  formatThreadBindingDurationLabel,
+  getThreadBindingManager,
+  listThreadBindingsBySessionKey,
+  listThreadBindingsBySessionKeyAsync,
+  listThreadBindingsForAccount,
+  reconcileAcpThreadBindingsOnStartup,
+  resolveDiscordThreadBindingIdleTimeoutMs,
+  resolveDiscordThreadBindingMaxAgeMs,
+  resolveThreadBindingIdleTimeoutMs,
+  resolveThreadBindingInactivityExpiresAt,
+  resolveThreadBindingIntroText,
+  resolveThreadBindingMaxAgeExpiresAt,
+  resolveThreadBindingMaxAgeMs,
+  resolveThreadBindingPersona,
+  resolveThreadBindingPersonaFromRecord,
+  resolveThreadBindingsEnabled,
+  resolveThreadBindingThreadName,
+  setThreadBindingIdleTimeoutBySessionKey,
+  setThreadBindingIdleTimeoutBySessionKeyAsync,
+  setThreadBindingMaxAgeBySessionKey,
+  setThreadBindingMaxAgeBySessionKeyAsync,
+  unbindThreadBindingsBySessionKey,
+  unbindThreadBindingsBySessionKeyAsync,
+  type AcpThreadBindingReconciliationResult,
+  type ThreadBindingManager,
+  type ThreadBindingRecord,
+  type ThreadBindingTargetKind,
+} from "./src/monitor/thread-bindings.js";

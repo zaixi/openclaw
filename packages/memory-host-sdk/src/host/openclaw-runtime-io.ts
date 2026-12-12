@@ -1,15 +1,24 @@
+// Narrow IO/runtime facade re-exported for memory host helpers.
+
 export {
-  CHARS_PER_TOKEN_ESTIMATE,
-  createSubsystemLogger,
-  detectMime,
-  estimateStringChars,
-  redactSensitiveText,
-  resolveGlobalSingleton,
+  configureSqliteConnectionPragmas,
+  configureSqliteWalMaintenance,
+} from "../../../../src/infra/sqlite-wal.js";
+export type {
+  SqliteConnectionPragmaOptions,
+  SqliteWalMaintenance,
+  SqliteWalMaintenanceOptions,
+} from "../../../../src/infra/sqlite-wal.js";
+export { root } from "../../../../src/infra/fs-safe.js";
+export { createSubsystemLogger } from "../../../../src/logging/subsystem.js";
+export { detectMime } from "@openclaw/media-core/mime";
+export { installProcessWarningFilter } from "../../../../src/infra/warning-filter.js";
+export { resolveGlobalSingleton } from "../../../../src/shared/global-singleton.js";
+export { runTasksWithConcurrency } from "../../../../src/utils/run-with-concurrency.js";
+export { splitShellArgs } from "../../../../src/utils/shell-argv.js";
+export {
   resolveUserPath,
-  runTasksWithConcurrency,
   shortenHomeInString,
   shortenHomePath,
-  splitShellArgs,
   truncateUtf16Safe,
-  writeFileWithinRoot,
-} from "./openclaw-runtime.js";
+} from "../../../../src/utils.js";

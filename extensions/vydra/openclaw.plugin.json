@@ -1,12 +1,22 @@
 {
   "id": "vydra",
+  "categories": ["media"],
+  "capabilityCatalogEntry": "./capability-catalog.ts",
   "activation": {
     "onStartup": false
   },
   "enabledByDefault": true,
   "providers": ["vydra"],
-  "providerAuthEnvVars": {
-    "vydra": ["VYDRA_API_KEY"]
+  "providerNames": {
+    "vydra": "Vydra"
+  },
+  "setup": {
+    "providers": [
+      {
+        "id": "vydra",
+        "envVars": ["VYDRA_API_KEY"]
+      }
+    ]
   },
   "providerAuthChoices": [
     {

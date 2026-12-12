@@ -1,28 +1,33 @@
+// Reader/cache for generated CLI startup metadata used by help and completion fast paths.
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const STARTUP_METADATA_FILE = "cli-startup-metadata.json";
-
-function resolveStartupMetadataPathCandidates(moduleUrl: string): string[] {
-  const moduleDir = path.dirname(fileURLToPath(moduleUrl));
-  return [
-    path.resolve(moduleDir, STARTUP_METADATA_FILE),
-    path.resolve(moduleDir, "..", STARTUP_METADATA_FILE),
-  ];
-}
+const startupMetadataByPath = new Map<string, Record<string, unknown> | null>();
 
 export function readCliStartupMetadata(moduleUrl: string): Record<string, unknown> | null {
-  for (const metadataPath of resolveStartupMetadataPathCandidates(moduleUrl)) {
+  // Check both source and bundled layouts; cache misses too so repeated help stays cheap.
+  const moduleDir = path.dirname(fileURLToPath(moduleUrl));
+  for (const metadataPath of [
+    path.resolve(moduleDir, STARTUP_METADATA_FILE),
+    path.resolve(moduleDir, "..", STARTUP_METADATA_FILE),
+  ]) {
+    const cached = startupMetadataByPath.get(metadataPath);
+    if (cached !== undefined) {
+      if (cached) {
+        return cached;
+      }
+      continue;
+    }
     try {
-      return JSON.parse(fs.readFileSync(metadataPath, "utf8")) as Record<string, unknown>;
+      const parsed = JSON.parse(fs.readFileSync(metadataPath, "utf8")) as Record<string, unknown>;
+      startupMetadataByPath.set(metadataPath, parsed);
+      return parsed;
     } catch {
       // Try the next bundled/source layout before falling back to dynamic startup work.
+      startupMetadataByPath.set(metadataPath, null);
     }
   }
   return null;
 }
-
-export const __testing = {
-  resolveStartupMetadataPathCandidates,
-};

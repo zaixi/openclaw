@@ -1,91 +1,185 @@
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
-import { getShellEnvAppliedKeys } from "../infra/shell-env.js";
-import { resolvePluginSetupProvider } from "../plugins/setup-registry.js";
+import { normalizeProviderIdForAuth } from "@openclaw/model-catalog-core/provider-id";
+import type { OpenClawConfig } from "../config/types.openclaw.js";
+import { isShellEnvAppliedKey } from "../infra/shell-env.js";
+import { resolvePluginSetupProviderCore } from "../plugins/setup-registry.js";
+import { resolveLocalProviderAuthEvidence } from "../secrets/provider-auth-evidence.js";
+import type {
+  ProviderAuthEvidence,
+  ProviderEnvVarLookupParams,
+} from "../secrets/provider-env-vars.js";
 import { normalizeOptionalSecretInput } from "../utils/normalize-secret-input.js";
-import { resolveProviderEnvApiKeyCandidates } from "./model-auth-env-vars.js";
+import { resolveProviderEnvAuthLookupMaps } from "./model-auth-env-vars.js";
 import { GCP_VERTEX_CREDENTIALS_MARKER } from "./model-auth-markers.js";
-import { resolveProviderIdForAuth } from "./provider-auth-aliases.js";
 
+// Resolves API keys and local auth evidence from environment state. This keeps
+// env-var lookup, shell-env provenance, and plugin setup fallbacks in one path.
 export type EnvApiKeyResult = {
   apiKey: string;
   source: string;
 };
 
-function hasGoogleVertexAdcCredentials(env: NodeJS.ProcessEnv): boolean {
-  const explicitCredentialsPath = normalizeOptionalSecretInput(env.GOOGLE_APPLICATION_CREDENTIALS);
-  if (explicitCredentialsPath) {
-    return fs.existsSync(explicitCredentialsPath);
-  }
-  const homeDir = normalizeOptionalSecretInput(env.HOME) ?? os.homedir();
-  return fs.existsSync(
-    path.join(homeDir, ".config", "gcloud", "application_default_credentials.json"),
-  );
+type ProviderEnvAuthEvidence = {
+  mode: "api-key" | "aws-sdk" | "oauth";
+  source: string;
+};
+
+/** Secret-free direct-auth fact retained for runtime credential resolution. */
+type ProviderDirectAuthPlanningEvidence =
+  | ({ kind: "environment" } & ProviderEnvAuthEvidence)
+  | {
+      kind: "setup-provider";
+      mode: "api-key";
+      source: "setup provider";
+    };
+
+export type EnvApiKeyLookupOptions = {
+  config?: OpenClawConfig;
+  workspaceDir?: string;
+  aliasMap?: Readonly<Record<string, string>>;
+  candidateMap?: Readonly<Record<string, readonly string[]>>;
+  authEvidenceMap?: Readonly<Record<string, readonly ProviderAuthEvidence[]>>;
+  setupProviderFallbackRefs?: readonly string[];
+  skipSetupProviderFallback?: boolean;
+};
+
+function prepareEnvAuthLookupMaps(
+  env: NodeJS.ProcessEnv,
+  options: EnvApiKeyLookupOptions & Pick<ProviderEnvVarLookupParams, "metadataSnapshot">,
+  includeSetupProviderFallback = false,
+) {
+  const lookupMaps =
+    !options.aliasMap ||
+    !options.candidateMap ||
+    !options.authEvidenceMap ||
+    (includeSetupProviderFallback && !options.setupProviderFallbackRefs)
+      ? resolveProviderEnvAuthLookupMaps({
+          config: options.config,
+          workspaceDir: options.workspaceDir,
+          env,
+          ...(includeSetupProviderFallback ? { metadataSnapshot: options.metadataSnapshot } : {}),
+        })
+      : undefined;
+  return {
+    aliasMap: options.aliasMap ?? lookupMaps?.aliasMap ?? {},
+    candidateMap: options.candidateMap ?? lookupMaps?.envCandidateMap ?? {},
+    authEvidenceMap: options.authEvidenceMap ?? lookupMaps?.authEvidenceMap ?? {},
+    lookupMaps,
+  };
 }
 
-function resolveGoogleVertexEnvApiKey(env: NodeJS.ProcessEnv): string | undefined {
-  const explicitApiKey = normalizeOptionalSecretInput(env.GOOGLE_CLOUD_API_KEY);
-  if (explicitApiKey) {
-    return explicitApiKey;
+/** Reports env/local auth presence without returning or resolving credential material. */
+export function resolveProviderEnvAuthEvidence(
+  provider: string,
+  env: NodeJS.ProcessEnv = process.env,
+  options: EnvApiKeyLookupOptions = {},
+): ProviderEnvAuthEvidence | null {
+  const providerId = normalizeProviderIdForAuth(provider);
+  const { aliasMap, candidateMap, authEvidenceMap } = prepareEnvAuthLookupMaps(env, options);
+  const normalized = aliasMap[providerId] ?? providerId;
+
+  for (const envVar of candidateMap[normalized] ?? []) {
+    if (!normalizeOptionalSecretInput(env[envVar])) {
+      continue;
+    }
+    const mode =
+      normalized === "amazon-bedrock" && envVar.startsWith("AWS_")
+        ? "aws-sdk"
+        : envVar.includes("OAUTH_TOKEN")
+          ? "oauth"
+          : "api-key";
+    return {
+      mode,
+      source: isShellEnvAppliedKey(envVar) ? `shell env: ${envVar}` : `env: ${envVar}`,
+    };
   }
-  const hasProject = Boolean(env.GOOGLE_CLOUD_PROJECT || env.GCLOUD_PROJECT);
-  const hasLocation = Boolean(env.GOOGLE_CLOUD_LOCATION);
-  return hasProject && hasLocation && hasGoogleVertexAdcCredentials(env)
-    ? GCP_VERTEX_CREDENTIALS_MARKER
-    : undefined;
+
+  const localEvidence = resolveLocalProviderAuthEvidence(authEvidenceMap[normalized], env);
+  if (localEvidence) {
+    return {
+      mode: normalized === "amazon-bedrock" ? "aws-sdk" : "api-key",
+      source: localEvidence.source,
+    };
+  }
+  return null;
+}
+
+/**
+ * Plans direct auth without loading a provider runtime or resolving credential material.
+ * Setup-provider refs are deferred evidence only; runtime lookup still decides availability.
+ */
+export function resolveProviderDirectAuthPlanningEvidence(
+  provider: string,
+  env: NodeJS.ProcessEnv = process.env,
+  options: EnvApiKeyLookupOptions & Pick<ProviderEnvVarLookupParams, "metadataSnapshot"> = {},
+): ProviderDirectAuthPlanningEvidence | null {
+  const { aliasMap, candidateMap, authEvidenceMap, lookupMaps } = prepareEnvAuthLookupMaps(
+    env,
+    options,
+    true,
+  );
+  const concrete = resolveProviderEnvAuthEvidence(provider, env, {
+    aliasMap,
+    candidateMap,
+    authEvidenceMap,
+  });
+  if (concrete) {
+    return { kind: "environment", ...concrete };
+  }
+
+  const providerId = normalizeProviderIdForAuth(provider);
+  const normalized = aliasMap[providerId] ?? providerId;
+  const setupProviderFallbackRefs =
+    options.setupProviderFallbackRefs ?? lookupMaps?.setupProviderFallbackRefs ?? [];
+  return setupProviderFallbackRefs.some((ref) => normalizeProviderIdForAuth(ref) === normalized)
+    ? { kind: "setup-provider", mode: "api-key", source: "setup provider" }
+    : null;
 }
 
 export function resolveEnvApiKey(
   provider: string,
   env: NodeJS.ProcessEnv = process.env,
+  options: EnvApiKeyLookupOptions = {},
 ): EnvApiKeyResult | null {
-  const normalized = resolveProviderIdForAuth(provider, { env });
-  const candidateMap = resolveProviderEnvApiKeyCandidates({ env });
-  const applied = new Set(getShellEnvAppliedKeys());
-  const pick = (envVar: string): EnvApiKeyResult | null => {
-    const value = normalizeOptionalSecretInput(env[envVar]);
-    if (!value) {
-      return null;
-    }
-    const source = applied.has(envVar) ? `shell env: ${envVar}` : `env: ${envVar}`;
-    return { apiKey: value, source };
-  };
-
+  const normalizedProvider = normalizeProviderIdForAuth(provider);
+  const { aliasMap, candidateMap, authEvidenceMap } = prepareEnvAuthLookupMaps(env, options);
+  const normalized = aliasMap[normalizedProvider] ?? normalizedProvider;
   const candidates = Object.hasOwn(candidateMap, normalized) ? candidateMap[normalized] : undefined;
-  if (Array.isArray(candidates)) {
+  if (candidates !== undefined) {
     for (const envVar of candidates) {
-      const resolved = pick(envVar);
-      if (resolved) {
-        return resolved;
+      const apiKey = normalizeOptionalSecretInput(env[envVar]);
+      if (apiKey) {
+        return {
+          apiKey,
+          source: isShellEnvAppliedKey(envVar) ? `shell env: ${envVar}` : `env: ${envVar}`,
+        };
       }
     }
+  }
+
+  const evidence = Object.hasOwn(authEvidenceMap, normalized)
+    ? authEvidenceMap[normalized]
+    : undefined;
+  const authEvidence = resolveLocalProviderAuthEvidence(evidence, env);
+  if (authEvidence) {
+    return { apiKey: authEvidence.credentialMarker, source: authEvidence.source };
+  }
+
+  if (candidates !== undefined || options.skipSetupProviderFallback === true) {
     return null;
   }
 
-  if (normalized === "google-vertex") {
-    const envKey = resolveGoogleVertexEnvApiKey(env);
-    if (!envKey) {
-      return null;
-    }
-    return { apiKey: envKey, source: "gcloud adc" };
-  }
-
-  const setupProvider = resolvePluginSetupProvider({
+  const setupProvider = resolvePluginSetupProviderCore({
     provider: normalized,
+    config: options.config,
+    workspaceDir: options.workspaceDir,
     env,
   });
-  if (setupProvider?.resolveConfigApiKey) {
-    const resolved = setupProvider.resolveConfigApiKey({
-      provider: normalized,
-      env,
-    });
-    if (resolved?.trim()) {
-      return {
-        apiKey: resolved,
-        source: resolved === GCP_VERTEX_CREDENTIALS_MARKER ? "gcloud adc" : "env",
-      };
-    }
+  const resolved = setupProvider?.resolveConfigApiKey?.({ provider: normalized, env });
+  if (resolved?.trim()) {
+    return {
+      apiKey: resolved,
+      source: resolved === GCP_VERTEX_CREDENTIALS_MARKER ? "gcloud adc" : "env",
+    };
   }
 
   return null;

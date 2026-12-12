@@ -1,228 +1,205 @@
+/** MiniMax CLI bootstrap and persisted ownership; provider plugins own other external auth. */
+import { normalizeProviderId } from "@openclaw/model-catalog-core/provider-id";
+import { resolveRequiredOsHomeDir } from "../../infra/home-dir.js";
+import { readMiniMaxCliCredentialsCached } from "../cli-credentials.js";
+import { EXTERNAL_CLI_SYNC_TTL_MS, MINIMAX_CLI_PROFILE_ID, authProfilesLog } from "./constants.js";
+import { hasUsableOAuthCredential } from "./credential-state.js";
+import { isOAuthRefreshFence } from "./oauth-refresh-marker.js";
 import {
-  readClaudeCliCredentialsCached,
-  readCodexCliCredentialsCached,
-  readMiniMaxCliCredentialsCached,
-} from "../cli-credentials.js";
-import {
-  CLAUDE_CLI_PROFILE_ID,
-  EXTERNAL_CLI_SYNC_TTL_MS,
-  MINIMAX_CLI_PROFILE_ID,
-  OPENAI_CODEX_DEFAULT_PROFILE_ID,
-} from "./constants.js";
-import { log } from "./constants.js";
-import {
-  areOAuthCredentialsEquivalent,
-  hasUsableOAuthCredential,
   isSafeToAdoptBootstrapOAuthIdentity,
-  isSafeToOverwriteStoredOAuthIdentity,
-  shouldBootstrapFromExternalCliCredential,
-  shouldReplaceStoredOAuthCredential,
+  type RuntimeExternalOAuthProfile,
 } from "./oauth-shared.js";
 import type { AuthProfileStore, OAuthCredential } from "./types.js";
 
-export {
-  areOAuthCredentialsEquivalent,
-  hasUsableOAuthCredential,
-  isSafeToAdoptBootstrapOAuthIdentity,
-  isSafeToOverwriteStoredOAuthIdentity,
-  shouldBootstrapFromExternalCliCredential,
-  shouldReplaceStoredOAuthCredential,
-} from "./oauth-shared.js";
+type ExternalCliAuthProfileOptions = {
+  allowKeychainPrompt?: boolean;
+  env?: NodeJS.ProcessEnv;
+  providerIds?: Iterable<string>;
+  profileIds?: Iterable<string>;
+};
 
-export type ExternalCliResolvedProfile = {
+type PersistedExternalCliAuthProfile = RuntimeExternalOAuthProfile & { persistence: "persisted" };
+
+const PERSISTED_EXTERNAL_CLI_AUTH_FLOW = "external-cli";
+const MINIMAX_PROVIDER = "minimax-portal";
+const MINIMAX_PROVIDER_IDS = [MINIMAX_PROVIDER, "minimax", "minimax-cli"];
+
+function isMiniMaxCliProfile(params: { profileId: string; credential?: OAuthCredential }): boolean {
+  return (
+    params.profileId === MINIMAX_CLI_PROFILE_ID &&
+    (!params.credential || MINIMAX_PROVIDER_IDS.includes(params.credential.provider))
+  );
+}
+
+function readMiniMaxCredential(env?: NodeJS.ProcessEnv, provider?: string): OAuthCredential | null {
+  const credential = readMiniMaxCliCredentialsCached({
+    ttlMs: EXTERNAL_CLI_SYNC_TTL_MS,
+    ...(env ? { homeDir: resolveRequiredOsHomeDir(env) } : {}),
+  });
+  return credential && provider !== undefined ? { ...credential, provider } : credential;
+}
+
+/** True when durable metadata assigns this stored profile to an external CLI owner. */
+export function isPersistedExternalCliAuthProfile(params: {
   profileId: string;
   credential: OAuthCredential;
-};
-
-type ExternalCliSyncProvider = {
-  profileId: string;
-  provider: string;
-  readCredentials: () => OAuthCredential | null;
-  // bootstrapOnly providers adopt the external CLI credential only to
-  // seed an empty slot; once a local OAuth credential exists for the
-  // profile, the local refresh token is treated as canonical and the
-  // CLI state must not replace or shadow it. Codex requires this to
-  // avoid clobbering a locally refreshed token with stale CLI state.
-  bootstrapOnly?: boolean;
-};
-
-function normalizeAuthIdentityToken(value: string | undefined): string | undefined {
-  const trimmed = value?.trim();
-  return trimmed ? trimmed : undefined;
-}
-
-function normalizeAuthEmailToken(value: string | undefined): string | undefined {
-  return normalizeAuthIdentityToken(value)?.toLowerCase();
-}
-
-// Keep this gate aligned with the canonical identity-copy rule in oauth.ts.
-export function isSafeToUseExternalCliCredential(
-  existing: OAuthCredential | undefined,
-  imported: OAuthCredential,
-): boolean {
-  if (!existing) {
-    return true;
-  }
-  if (existing.provider !== imported.provider) {
+}): boolean {
+  if (!isMiniMaxCliProfile(params)) {
     return false;
   }
-
-  const existingAccountId = normalizeAuthIdentityToken(existing.accountId);
-  const importedAccountId = normalizeAuthIdentityToken(imported.accountId);
-  const existingEmail = normalizeAuthEmailToken(existing.email);
-  const importedEmail = normalizeAuthEmailToken(imported.email);
-
-  if (existingAccountId !== undefined && importedAccountId !== undefined) {
-    return existingAccountId === importedAccountId;
-  }
-  if (existingEmail !== undefined && importedEmail !== undefined) {
-    return existingEmail === importedEmail;
-  }
-
-  const existingHasIdentity = existingAccountId !== undefined || existingEmail !== undefined;
-  if (existingHasIdentity) {
-    return false;
-  }
-  return true;
+  // Historical native MiniMax logins and CLI imports share an unmarked shape.
+  // Only exact CLI token backfill may assign durable external ownership.
+  return params.credential.authFlow === PERSISTED_EXTERNAL_CLI_AUTH_FLOW;
 }
 
-const EXTERNAL_CLI_SYNC_PROVIDERS: ExternalCliSyncProvider[] = [
-  {
-    profileId: OPENAI_CODEX_DEFAULT_PROFILE_ID,
-    provider: "openai-codex",
-    readCredentials: () => readCodexCliCredentialsCached({ ttlMs: EXTERNAL_CLI_SYNC_TTL_MS }),
-    bootstrapOnly: true,
-  },
-  {
-    profileId: CLAUDE_CLI_PROFILE_ID,
-    provider: "claude-cli",
-    readCredentials: () => {
-      const credential = readClaudeCliCredentialsCached({ ttlMs: EXTERNAL_CLI_SYNC_TTL_MS });
-      if (credential?.type !== "oauth") {
-        return null;
-      }
-      return { ...credential, provider: "claude-cli" };
-    },
-  },
-  {
-    profileId: MINIMAX_CLI_PROFILE_ID,
-    provider: "minimax-portal",
-    readCredentials: () => readMiniMaxCliCredentialsCached({ ttlMs: EXTERNAL_CLI_SYNC_TTL_MS }),
-  },
-];
-
-function resolveExternalCliSyncProvider(params: {
-  profileId: string;
-  credential?: OAuthCredential;
-}): ExternalCliSyncProvider | null {
-  const provider = EXTERNAL_CLI_SYNC_PROVIDERS.find(
-    (entry) => entry.profileId === params.profileId,
-  );
-  if (!provider) {
-    return null;
-  }
-  if (params.credential && provider.provider !== params.credential.provider) {
-    return null;
-  }
-  return provider;
+function markPersistedExternalCliCredential(credential: OAuthCredential): OAuthCredential {
+  return { ...credential, authFlow: PERSISTED_EXTERNAL_CLI_AUTH_FLOW };
 }
 
+/** Provider ids whose external CLI credentials can be refreshed by this owner. */
+export function listExternalCliSyncProviderIds(): string[] {
+  return [...MINIMAX_PROVIDER_IDS];
+}
+
+/** Read a CLI credential only for safe bootstrap of an unusable local profile. */
 export function readExternalCliBootstrapCredential(params: {
   profileId: string;
   credential: OAuthCredential;
 }): OAuthCredential | null {
-  const provider = resolveExternalCliSyncProvider(params);
-  if (!provider) {
+  if (!isMiniMaxCliProfile(params)) {
     return null;
   }
-  // bootstrapOnly providers must not replace an existing local credential
-  // during runtime refresh. The oauth-manager only calls this hook when a
-  // local credential is already present, so returning null here keeps the
-  // locally stored refresh token canonical.
-  if (provider.bootstrapOnly) {
+  const imported = readMiniMaxCredential(undefined, params.credential.provider);
+  if (imported && isOAuthRefreshFence(params.credential)) {
+    // An external snapshot has no generation ordering proof. It must not clear
+    // a fence and make an older single-use refresh token replayable.
     return null;
   }
-  return provider.readCredentials();
+  return imported;
 }
 
-export const readManagedExternalCliCredential = readExternalCliBootstrapCredential;
+function normalizeProviderScope(values: Iterable<string> | undefined): Set<string> | undefined {
+  return values === undefined
+    ? undefined
+    : new Set(Array.from(values, normalizeProviderId).filter(Boolean));
+}
 
+function isMiniMaxCliInScope(params: {
+  store: AuthProfileStore;
+  options?: ExternalCliAuthProfileOptions;
+}): boolean {
+  const { options, store } = params;
+  const providerScope = normalizeProviderScope(options?.providerIds);
+  if (providerScope === undefined && options?.profileIds === undefined) {
+    const existing = store.profiles[MINIMAX_CLI_PROFILE_ID];
+    return (
+      Object.hasOwn(store.profiles, MINIMAX_CLI_PROFILE_ID) &&
+      existing?.type === "oauth" &&
+      MINIMAX_PROVIDER_IDS.includes(existing.provider)
+    );
+  }
+  if (
+    Array.from(options?.profileIds ?? []).some(
+      (profileId) => MINIMAX_CLI_PROFILE_ID === profileId.trim(),
+    )
+  ) {
+    return true;
+  }
+  return MINIMAX_PROVIDER_IDS.some((alias) => providerScope?.has(alias));
+}
+
+/** True when the built-in CLI owns a refreshable profile slot. */
+export function isExternalCliAuthProfileInScope(params: {
+  store: AuthProfileStore;
+  profileId: string;
+}): boolean {
+  return (
+    params.profileId === MINIMAX_CLI_PROFILE_ID && isMiniMaxCliInScope({ store: params.store })
+  );
+}
+
+function backfillExternalCliIdentity(params: {
+  existingOAuth: OAuthCredential;
+  env?: NodeJS.ProcessEnv;
+}): OAuthCredential | null {
+  const creds = readMiniMaxCredential(params.env);
+  // Matching token material proves the stored profile came from this CLI owner.
+  // Persist that fact so refresh ownership does not depend on a later file read.
+  const sameLogin = creds?.refresh === params.existingOAuth.refresh;
+  if (!sameLogin) {
+    return null;
+  }
+  const credential = markPersistedExternalCliCredential({
+    ...params.existingOAuth,
+    ...(params.existingOAuth.email || !creds.email ? {} : { email: creds.email }),
+  });
+  return credential.authFlow === params.existingOAuth.authFlow &&
+    credential.email === params.existingOAuth.email
+    ? null
+    : credential;
+}
+
+/** Resolve scoped external CLI auth profiles available to overlay or persist. */
 export function resolveExternalCliAuthProfiles(
   store: AuthProfileStore,
-): ExternalCliResolvedProfile[] {
-  const profiles: ExternalCliResolvedProfile[] = [];
+  options?: ExternalCliAuthProfileOptions,
+): PersistedExternalCliAuthProfile[] {
   const now = Date.now();
-  for (const providerConfig of EXTERNAL_CLI_SYNC_PROVIDERS) {
-    const creds = providerConfig.readCredentials();
-    if (!creds) {
-      continue;
-    }
-    const existing = store.profiles[providerConfig.profileId];
-    const existingOAuth =
-      existing?.type === "oauth" && existing.provider === providerConfig.provider
-        ? existing
-        : undefined;
-    if (existing && !existingOAuth) {
-      log.debug("kept explicit local auth over external cli bootstrap", {
-        profileId: providerConfig.profileId,
-        provider: providerConfig.provider,
-        localType: existing.type,
-        localProvider: existing.provider,
-      });
-      continue;
-    }
-    if (providerConfig.bootstrapOnly && existingOAuth) {
-      log.debug("kept local oauth over external cli bootstrap-only provider", {
-        profileId: providerConfig.profileId,
-        provider: providerConfig.provider,
-      });
-      continue;
-    }
-    if (existingOAuth && !isSafeToUseExternalCliCredential(existingOAuth, creds)) {
-      log.warn("refused external cli oauth bootstrap: identity mismatch", {
-        profileId: providerConfig.profileId,
-        provider: providerConfig.provider,
-      });
-      continue;
-    }
-    if (
-      existingOAuth &&
-      !isSafeToAdoptBootstrapOAuthIdentity(existingOAuth, creds) &&
-      !areOAuthCredentialsEquivalent(existingOAuth, creds)
-    ) {
-      log.warn("refused external cli oauth bootstrap: identity mismatch or missing binding", {
-        profileId: providerConfig.profileId,
-        provider: providerConfig.provider,
-      });
-      continue;
-    }
-    if (
-      !shouldBootstrapFromExternalCliCredential({
-        existing: existingOAuth,
-        imported: creds,
-        now,
-      })
-    ) {
-      if (existingOAuth) {
-        log.debug("kept usable local oauth over external cli bootstrap", {
-          profileId: providerConfig.profileId,
-          provider: providerConfig.provider,
-          localExpires: existingOAuth.expires,
-          externalExpires: creds.expires,
-        });
-      }
-      continue;
-    }
-    log.debug("used external cli oauth bootstrap because local oauth was missing or unusable", {
-      profileId: providerConfig.profileId,
-      provider: providerConfig.provider,
-      localExpires: existingOAuth?.expires,
-      externalExpires: creds.expires,
-    });
-    profiles.push({
-      profileId: providerConfig.profileId,
-      credential: creds,
-    });
+  if (!isMiniMaxCliInScope({ store, options })) {
+    return [];
   }
-  return profiles;
+  const profileId = MINIMAX_CLI_PROFILE_ID;
+  const existing = store.profiles[profileId];
+  const existingOAuth =
+    existing?.type === "oauth" && MINIMAX_PROVIDER_IDS.includes(existing.provider)
+      ? existing
+      : undefined;
+  if (existing && !existingOAuth) {
+    return [];
+  }
+  if (existingOAuth && hasUsableOAuthCredential(existingOAuth, { now })) {
+    // Profiles synced before identity capture carry no email; backfill the
+    // non-secret metadata once the CLI read proves it is the same login.
+    const backfilled = backfillExternalCliIdentity({
+      existingOAuth,
+      env: options?.env,
+    });
+    return backfilled
+      ? [
+          {
+            profileId,
+            credential: backfilled,
+            persistence: "persisted",
+          },
+        ]
+      : [];
+  }
+  const creds = readMiniMaxCredential(options?.env, existingOAuth?.provider ?? MINIMAX_PROVIDER);
+  if (!creds) {
+    return [];
+  }
+  if (existingOAuth && isOAuthRefreshFence(existingOAuth)) {
+    authProfilesLog.warn("refused unordered external cli oauth recovery for a fenced profile", {
+      profileId,
+      provider: MINIMAX_PROVIDER,
+    });
+    return [];
+  }
+  if (existingOAuth && !isSafeToAdoptBootstrapOAuthIdentity(existingOAuth, creds)) {
+    authProfilesLog.warn("refused external cli oauth bootstrap: identity mismatch", {
+      profileId,
+      provider: MINIMAX_PROVIDER,
+    });
+    return [];
+  }
+  if (!hasUsableOAuthCredential(creds, { now })) {
+    return [];
+  }
+  return [
+    {
+      profileId,
+      credential: markPersistedExternalCliCredential(creds),
+      persistence: "persisted",
+    },
+  ];
 }

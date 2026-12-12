@@ -1,171 +1,266 @@
-import { readFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { cp, mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { BUNDLED_PLUGIN_ROOT_DIR } from "openclaw/plugin-sdk/test-fixtures";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
+import { isMap, parseAllDocuments } from "yaml";
+import { useAutoCleanupTempDirTracker } from "../test/helpers/temp-dir.js";
+import { resolveTestNodeExecPath } from "./test-utils/node-process.js";
 
 const repoRoot = resolve(fileURLToPath(new URL(".", import.meta.url)), "..");
-const dockerfilePath = join(repoRoot, "Dockerfile");
-const packageJsonPath = join(repoRoot, "package.json");
+const tempDirs = useAutoCleanupTempDirTracker(afterEach);
 
-function collapseDockerContinuations(dockerfile: string): string {
-  return dockerfile.replace(/\\\r?\n[ \t]*/g, " ");
+async function readDockerfile(name = "Dockerfile", collapse = false) {
+  const text = await readFile(join(repoRoot, name), "utf8");
+  return collapse ? text.replace(/\\\r?\n[ \t]*/g, " ") : text;
+}
+
+async function copyTo(source: string, target: string) {
+  await mkdir(dirname(target), { recursive: true });
+  await cp(source, target, { recursive: true });
+}
+
+function run(file: string, args: string[], env: NodeJS.ProcessEnv, cwd?: string) {
+  execFileSync(file, args, { cwd, env: { PATH: process.env.PATH, ...env }, stdio: "pipe" });
+}
+
+function expectInOrder(text: string, ...fragments: string[]) {
+  let previous = -1;
+  for (const fragment of fragments) {
+    const index = text.indexOf(fragment);
+    expect(index, fragment).toBeGreaterThan(previous);
+    previous = index;
+  }
+}
+
+function expectContains(text: string, ...fragments: string[]) {
+  for (const fragment of fragments) {
+    expect(text).toContain(fragment);
+  }
+}
+
+async function stageManifests(body: string, fixture: string, stage: string) {
+  const stageRoot = join(fixture, stage);
+  const expanded = body.replaceAll("${OPENCLAW_BUNDLED_PLUGIN_DIR}", BUNDLED_PLUGIN_ROOT_DIR);
+  for (const [, from, inputs, destination] of expanded.matchAll(
+    /^COPY (?:--from=(\S+) )?(.+) (\S+)$/gm,
+  )) {
+    assert(inputs && destination, "Docker manifest COPY inputs are missing");
+    const sourceRoot = from ? join(fixture, from) : repoRoot;
+    const destinationRoot = join(stageRoot, destination.startsWith("/") ? "" : "app", destination);
+    for (const input of inputs.split(/\s+/)) {
+      const source = join(sourceRoot, input);
+      const sourceStat = await stat(source);
+      const target =
+        !sourceStat.isDirectory() && destination.endsWith("/")
+          ? join(destinationRoot, basename(input))
+          : destinationRoot;
+      if (from || sourceStat.isFile()) {
+        await copyTo(source, target);
+        continue;
+      }
+      await mkdir(target, { recursive: true });
+      // The extraction stage reads only direct workspace manifests, not their source trees.
+      const entries = await readdir(source, { withFileTypes: true });
+      for (const entry of entries.filter((item) => item.isDirectory())) {
+        const files = await readdir(join(source, entry.name));
+        for (const file of files.filter(
+          (name) => name === "package.json" || name === "openclaw.plugin.json",
+        )) {
+          await copyTo(join(source, entry.name, file), join(target, entry.name, file));
+        }
+      }
+    }
+  }
+  return stageRoot;
 }
 
 describe("Dockerfile", () => {
-  it("uses full bookworm for build stages and slim bookworm for runtime", async () => {
-    const dockerfile = await readFile(dockerfilePath, "utf8");
-    expect(dockerfile).toContain(
-      'ARG OPENCLAW_NODE_BOOKWORM_IMAGE="node:24-bookworm@sha256:3a09aa6354567619221ef6c45a5051b671f953f0a1924d1f819ffb236e520e6b"',
-    );
-    expect(dockerfile).toContain(
-      'ARG OPENCLAW_NODE_BOOKWORM_SLIM_IMAGE="node:24-bookworm-slim@sha256:e8e2e91b1378f83c5b2dd15f0247f34110e2fe895f6ca7719dbb780f929368eb"',
-    );
-    expect(dockerfile).toContain("FROM ${OPENCLAW_NODE_BOOKWORM_IMAGE} AS ext-deps");
-    expect(dockerfile).toContain("FROM ${OPENCLAW_NODE_BOOKWORM_IMAGE} AS build");
-    expect(dockerfile).toContain("FROM ${OPENCLAW_NODE_BOOKWORM_SLIM_IMAGE} AS base-runtime");
-    expect(dockerfile).toContain("FROM base-runtime");
-    expect(dockerfile).toContain("current multi-arch manifest list entries");
-    expect(dockerfile).not.toContain("current amd64 entry");
-    expect(dockerfile).not.toContain("OPENCLAW_VARIANT");
-  });
+  it.runIf(process.platform !== "win32").each(["", "matrix"])(
+    "stages locked manifests and optional plugin selection: %j",
+    async (selection) => {
+      const dockerfile = await readDockerfile("Dockerfile", true);
+      const stages = new Map(
+        [...dockerfile.matchAll(/^FROM \S+ AS (\S+)\n([\s\S]*?)(?=^FROM |(?![\s\S]))/gm)].map(
+          ([, name, body]) => [name, body],
+        ),
+      );
+      const workspaceBody = stages.get("workspace-deps");
+      const dependencyBody = stages.get("dependency-inputs");
+      assert(workspaceBody && dependencyBody, "Docker dependency input stages are missing");
+      const fixture = tempDirs.make("openclaw-docker-workspace-manifests-");
+      const workspaceRoot = await stageManifests(workspaceBody, fixture, "workspace-deps");
+      const extraction = [...workspaceBody.matchAll(/^RUN (.+)$/gm)]
+        .map(([, command]) => command)
+        .join("\n")
+        .replace(/\/(tmp|out)(?=\/|["\s]|$)/g, `${workspaceRoot}/$1`);
+      expect(extraction).not.toBe("");
+      run("/bin/sh", ["-eu", "-c", extraction], {
+        OPENCLAW_EXTENSIONS: selection,
+        OPENCLAW_BUNDLED_PLUGIN_DIR: BUNDLED_PLUGIN_ROOT_DIR,
+      });
+      const inputsRoot = await stageManifests(dependencyBody, fixture, "dependency-inputs");
+      const appRoot = join(inputsRoot, "app");
+      const documents = parseAllDocuments(await readFile(join(appRoot, "pnpm-lock.yaml"), "utf8"));
+      expect(documents.flatMap((document) => document.errors)).toEqual([]);
+      const importers = documents.at(-1)?.get("importers", true);
+      assert(isMap(importers), "Application pnpm lockfile importers are missing");
+      expect(importers.items.length).toBeGreaterThan(1);
+      for (const importer of importers.items) {
+        const manifest = join(String(importer.key), "package.json");
+        expect(
+          await readFile(join(appRoot, manifest)).catch(() => null),
+          `Docker dependency inputs are missing ${manifest}`,
+        ).toEqual(await readFile(join(repoRoot, manifest)));
+      }
 
-  it("installs CA certificates in the slim runtime stage", async () => {
-    const dockerfile = await readFile(dockerfilePath, "utf8");
-    const collapsed = collapseDockerContinuations(dockerfile);
-    const runtimeIndex = collapsed.indexOf(
-      "FROM ${OPENCLAW_NODE_BOOKWORM_SLIM_IMAGE} AS base-runtime",
-    );
-    const caInstallIndex = collapsed.indexOf(
-      "ca-certificates procps hostname curl git lsof openssl",
-    );
+      const readPluginDirs = (kind: string) =>
+        readFile(join(inputsRoot, `tmp/openclaw-${kind}-plugin-dirs`), "utf8");
+      expect(await readPluginDirs("selected")).toBe(selection ? `${selection}\n` : "");
+      const installed = (await readPluginDirs("workspace")).trim().split("\n");
+      expect(installed).toContain("telegram");
+      expect(installed).not.toContain("facetime");
+      expect(installed.includes("matrix")).toBe(selection === "matrix");
+    },
+  );
 
-    expect(runtimeIndex).toBeGreaterThan(-1);
-    expect(caInstallIndex).toBeGreaterThan(runtimeIndex);
-    expect(caInstallIndex).toBeLessThan(collapsed.indexOf("RUN chown node:node /app"));
-    expect(collapsed).toMatch(/apt-get install -y --no-install-recommends\s+ca-certificates/);
-    expect(collapsed).toContain("update-ca-certificates");
-  });
+  it.each([
+    { pluginRoot: "extensions", privateQa: false },
+    { pluginRoot: "extensions", privateQa: true },
+    { pluginRoot: "bundled-plugins", privateQa: false },
+    { pluginRoot: "bundled-plugins", privateQa: true },
+  ])(
+    "stages $pluginRoot test sources with private QA=$privateQa",
+    async ({ pluginRoot, privateQa }) => {
+      const dockerfile = await readDockerfile("Dockerfile", true);
+      const stage = dockerfile.match(/^FROM build AS runtime-build-output\n([\s\S]*?)(?=^FROM )/m);
+      assert(stage?.[1], "Missing runtime build output stage");
+      const commands = Array.from(stage[1].matchAll(/^RUN (.+)$/gm), ([, command]) => command);
+      const fixture = tempDirs.make("docker-runtime-plugin-tests-");
+      const plugin = join(fixture, pluginRoot, "fixture");
+      await mkdir(plugin, { recursive: true });
+      await mkdir(join(fixture, "packages"));
+      await writeFile(join(fixture, "selected-plugin-dirs"), privateQa ? "qa-lab\n" : "");
+      await writeFile(join(plugin, "index.ts"), "runtime");
+      await writeFile(join(plugin, "index.test.ts"), "test");
+      await writeFile(join(fixture, "packages", "outside.test.ts"), "outside");
 
-  it("installs optional browser dependencies after pnpm install", async () => {
-    const dockerfile = await readFile(dockerfilePath, "utf8");
-    const installIndex = dockerfile.indexOf("pnpm install --frozen-lockfile");
-    const browserArgIndex = dockerfile.indexOf("ARG OPENCLAW_INSTALL_BROWSER");
+      const script = commands
+        .join(" && ")
+        .replaceAll("/tmp/openclaw-selected-plugin-dirs", "selected-plugin-dirs");
+      run("/bin/sh", ["-eu", "-c", script], { OPENCLAW_BUNDLED_PLUGIN_DIR: pluginRoot }, fixture);
 
-    expect(installIndex).toBeGreaterThan(-1);
-    expect(browserArgIndex).toBeGreaterThan(-1);
-    expect(browserArgIndex).toBeGreaterThan(installIndex);
-    expect(dockerfile).toContain(
-      "node /app/node_modules/playwright-core/cli.js install --with-deps chromium",
+      const expected = privateQa ? ["index.test.ts", "index.ts"] : ["index.ts"];
+      expect((await readdir(plugin)).toSorted()).toEqual(expected);
+      expect(await readFile(join(fixture, "packages", "outside.test.ts"), "utf8")).toBe("outside");
+    },
+  );
+
+  it("keeps validated plugin selection outside build-context copies", async () => {
+    const dockerfile = await readDockerfile();
+    expectInOrder(
+      dockerfile,
+      "COPY --from=workspace-deps /out/openclaw-selected-plugin-dirs /tmp/openclaw-selected-plugin-dirs",
+      "COPY . .",
     );
-    expect(dockerfile).toContain("apt-get install -y --no-install-recommends xvfb");
-  });
-
-  it("verifies matrix-sdk-crypto native addons without hardcoded pnpm virtual-store paths", async () => {
-    const dockerfile = await readFile(dockerfilePath, "utf8");
-    expect(dockerfile).toContain("Verifying critical native addons");
-    expect(dockerfile).toContain('find /app/node_modules -name "matrix-sdk-crypto*.node"');
-    expect(dockerfile).toContain(
-      "node /app/node_modules/@matrix-org/matrix-sdk-crypto-nodejs/download-lib.js",
-    );
-    expect(dockerfile).toContain("matrix-sdk-crypto native addon missing after retries");
-    expect(dockerfile).not.toMatch(
-      /ADDON_DIR=.*node_modules\/\.pnpm\/@matrix-org\+matrix-sdk-crypto-nodejs@/,
-    );
-  });
-
-  it("copies postinstall helper imports before pnpm install", async () => {
-    const dockerfile = await readFile(dockerfilePath, "utf8");
-    const installIndex = dockerfile.indexOf("pnpm install --frozen-lockfile");
-    const postinstallIndex = dockerfile.indexOf("COPY scripts/postinstall-bundled-plugins.mjs");
-    const distImportHelperIndex = dockerfile.indexOf(
-      "COPY scripts/lib/package-dist-imports.mjs ./scripts/lib/package-dist-imports.mjs",
-    );
-
-    expect(postinstallIndex).toBeGreaterThan(-1);
-    expect(distImportHelperIndex).toBeGreaterThan(-1);
-    expect(postinstallIndex).toBeLessThan(installIndex);
-    expect(distImportHelperIndex).toBeLessThan(installIndex);
-  });
-
-  it("prunes runtime dependencies after the build stage", async () => {
-    const dockerfile = await readFile(dockerfilePath, "utf8");
-    expect(dockerfile).toContain("FROM build AS runtime-assets");
-    expect(dockerfile).toContain("ARG OPENCLAW_EXTENSIONS");
-    expect(dockerfile).toContain("ARG OPENCLAW_BUNDLED_PLUGIN_DIR");
-    expect(dockerfile).toContain("pnpm-workspace.runtime.yaml");
-    expect(dockerfile).toContain("  - ui\\n");
-    expect(dockerfile).toContain("CI=true NPM_CONFIG_FROZEN_LOCKFILE=false pnpm prune --prod");
-    expect(dockerfile).toContain("prune must not rediscover unrelated workspaces");
-    expect(dockerfile).not.toContain(
-      `npm install --prefix "${BUNDLED_PLUGIN_ROOT_DIR}/$ext" --omit=dev --silent`,
-    );
-    expect(dockerfile).toContain(
-      "COPY --from=runtime-assets --chown=node:node /app/node_modules ./node_modules",
-    );
-    expect(dockerfile).toContain(
-      "COPY --from=runtime-assets --chown=node:node /app/patches ./patches",
-    );
-  });
-
-  it("keeps package manager patch files in runtime images", async () => {
-    const dockerfile = await readFile(dockerfilePath, "utf8");
-    const packageJson = JSON.parse(await readFile(packageJsonPath, "utf8")) as {
-      pnpm?: { patchedDependencies?: Record<string, string> };
-    };
-
-    expect(Object.keys(packageJson.pnpm?.patchedDependencies ?? {})).not.toHaveLength(0);
-    expect(dockerfile).toContain(
-      "COPY --from=runtime-assets --chown=node:node /app/patches ./patches",
+    expect(dockerfile).not.toContain("/app/.openclaw-selected-plugin-dirs");
+    expect(dockerfile).not.toContain("./.openclaw-selected-plugin-dirs");
+    expectContains(
+      dockerfile,
+      'selected_plugin_dirs="$(cat /tmp/openclaw-selected-plugin-dirs)"',
+      'OPENCLAW_EXTENSIONS="$(cat /tmp/openclaw-selected-plugin-dirs)"',
     );
   });
 
-  it("does not override bundled plugin discovery in runtime images", async () => {
-    const dockerfile = collapseDockerContinuations(await readFile(dockerfilePath, "utf8"));
-    expect(dockerfile).toContain(`ARG OPENCLAW_BUNDLED_PLUGIN_DIR=${BUNDLED_PLUGIN_ROOT_DIR}`);
-    expect(dockerfile).not.toMatch(/^\s*ENV\b[^\n]*\bOPENCLAW_BUNDLED_PLUGINS_DIR\b/m);
-  });
+  it.each(["Dockerfile", "scripts/docker/cleanup-smoke/Dockerfile"])(
+    "runs root lifecycle scripts from %s dependency inputs",
+    async (dockerfileName) => {
+      const dockerfile = await readDockerfile(dockerfileName, true);
+      const installIndex = dockerfile.indexOf("pnpm install --frozen-lockfile");
+      expect(installIndex).toBeGreaterThan(-1);
+      const fixture = tempDirs.make("openclaw-docker-lifecycle-");
+      // Execute lifecycle scripts using only actual pre-install COPY inputs.
+      for (const [, sources, destination] of dockerfile
+        .slice(0, installIndex)
+        .matchAll(/^COPY (?!-{2})([^\n]+) (\.\/\S*)$/gm)) {
+        assert(sources && destination, "Expected local COPY sources and destination");
+        const inputs = sources
+          .split(/\s+/)
+          .filter((s) => s === "package.json" || s.endsWith(".mjs"));
+        for (const input of inputs) {
+          await copyTo(
+            join(repoRoot, input),
+            join(fixture, destination, destination.endsWith("/") ? basename(input) : ""),
+          );
+        }
+      }
+      const packageJson = JSON.parse(await readFile(join(fixture, "package.json"), "utf8")) as {
+        scripts: Record<string, string>;
+      };
+      const home = join(fixture, "home");
+      await mkdir(home);
+      const env = { HOME: home, USERPROFILE: home, npm_config_user_agent: "pnpm/12" };
+      for (const lifecycle of ["preinstall", "install", "postinstall", "prepare"]) {
+        const command = packageJson.scripts[lifecycle];
+        if (!command) {
+          continue;
+        }
+        const scriptPath = command.match(/^node (scripts\/[^\s]+)$/)?.[1];
+        assert(scriptPath, `Unsupported root lifecycle command: ${command}`);
+        const execute = () => run(resolveTestNodeExecPath(), [scriptPath], env, fixture);
+        expect.soft(execute, lifecycle).not.toThrow();
+      }
+    },
+  );
 
   it("normalizes plugin and agent paths permissions in image layers", async () => {
-    const dockerfile = await readFile(dockerfilePath, "utf8");
-    expect(dockerfile).toContain(
+    const dockerfile = await readDockerfile();
+    expectContains(
+      dockerfile,
       "RUN for dir in /app/${OPENCLAW_BUNDLED_PLUGIN_DIR} /app/.agent /app/.agents; do \\",
+      'find "$dir" -type d -exec chmod 755 {} +',
+      'find "$dir" -type f -exec chmod 644 {} +',
     );
-    expect(dockerfile).toContain('find "$dir" -type d -exec chmod 755 {} +');
-    expect(dockerfile).toContain('find "$dir" -type f -exec chmod 644 {} +');
   });
 
-  it("Docker GPG fingerprint awk uses correct quoting for OPENCLAW_SANDBOX=1 build", async () => {
-    const dockerfile = await readFile(dockerfilePath, "utf8");
+  it("counts primary pub keys before Docker apt fingerprint compare and dearmor", async () => {
+    const dockerfile = await readDockerfile("Dockerfile", true);
     expect(dockerfile).toContain('== "fpr" {');
     expect(dockerfile).not.toContain('\\"fpr\\"');
+    expect(dockerfile).toMatch(
+      /curl -fsSL --connect-timeout 10 --max-time 120\s+https:\/\/download\.docker\.com\/linux\/debian\/gpg -o \/tmp\/docker\.gpg\.asc/u,
+    );
+    const anchor = dockerfile.indexOf(
+      "https://download.docker.com/linux/debian/gpg -o /tmp/docker.gpg.asc",
+    );
+    const slice = dockerfile.slice(anchor);
+    expectContains(slice, '$1 == "pub"', '[ "$docker_gpg_pub_count" != "1" ]');
+    expect(slice).not.toContain('\\"pub\\"');
+    expectInOrder(slice, "docker_gpg_pub_count=", "actual_fingerprint=", "gpg --dearmor");
   });
 
-  it("keeps runtime pnpm available", async () => {
-    const dockerfile = await readFile(dockerfilePath, "utf8");
-    expect(dockerfile).toContain("ENV COREPACK_HOME=/usr/local/share/corepack");
-    expect(dockerfile).toContain(
-      'corepack prepare "$(node -p "require(\'./package.json\').packageManager")" --activate',
+  it("keeps the home traversable for custom UIDs and named-volume mount points private", async () => {
+    const dockerfile = await readDockerfile();
+    const runtime = dockerfile.slice(dockerfile.lastIndexOf("FROM base-runtime"));
+    // The node-owned parent must precede the private leaf directories.
+    expectInOrder(
+      runtime,
+      "FROM base-runtime",
+      "RUN chmod 0755 /home/node",
+      "RUN install -d -m 0755 -o node -g node /home/node/.config",
+      "install -d -m 0700 -o node -g node \\",
+      "USER node",
     );
-  });
-
-  it("pre-creates the OpenClaw home before switching to the node user", async () => {
-    const dockerfile = await readFile(dockerfilePath, "utf8");
-    const runtimeStageIndex = dockerfile.lastIndexOf("FROM base-runtime");
-    const stateDirIndex = dockerfile.indexOf(
-      "RUN install -d -m 0700 -o node -g node /home/node/.openclaw && \\",
-      runtimeStageIndex,
-    );
-    const userIndex = dockerfile.indexOf("USER node", runtimeStageIndex);
-
-    expect(runtimeStageIndex).toBeGreaterThan(-1);
-    expect(stateDirIndex).toBeGreaterThan(-1);
-    expect(userIndex).toBeGreaterThan(-1);
-    expect(stateDirIndex).toBeGreaterThan(runtimeStageIndex);
-    expect(stateDirIndex).toBeLessThan(userIndex);
+    expect(runtime).not.toMatch(/chmod\s+(?:-R\s+0755|0755\s+-R)\s+\/home\/node/u);
     expect(dockerfile).not.toContain("mkdir -p /home/node/.openclaw");
-    expect(dockerfile).toContain(
+    expectContains(
+      dockerfile,
       "stat -c '%U:%G %a' /home/node/.openclaw | grep -qx 'node:node 700'",
+      "stat -c '%U:%G %a' /home/node/.openclaw/workspace | grep -qx 'node:node 700'",
+      "stat -c '%U:%G %a' /home/node/.config | grep -qx 'node:node 755'",
+      "stat -c '%U:%G %a' /home/node/.config/openclaw | grep -qx 'node:node 700'",
     );
   });
 });

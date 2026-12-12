@@ -1,1 +1,5 @@
-export { callGatewayLeastPrivilege, randomIdempotencyKey } from "../../gateway/call.js";
+export {
+  callGatewayLeastPrivilege,
+  isGatewayTransportError,
+  randomIdempotencyKey,
+} from "../../gateway/call.js";

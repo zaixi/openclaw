@@ -1,211 +1,306 @@
+import "../commands/models/accounts.js";
+import "../commands/models/auth-order.js";
 import { Command } from "commander";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { defaultRuntime, ExitError } from "../runtime.js";
 import { runRegisteredCli } from "../test-utils/command-runner.js";
 import { registerModelsCli } from "./models-cli.js";
+import { isModelsPlainMachineOutput } from "./models-output-mode.js";
+import { isCommandJsonOutputMode } from "./program/json-mode.js";
 
 const mocks = vi.hoisted(() => ({
+  modelsListCommand: vi.fn().mockResolvedValue(undefined),
   modelsStatusCommand: vi.fn().mockResolvedValue(undefined),
-  noopAsync: vi.fn(async () => undefined),
-  modelsAuthAddCommand: vi.fn().mockResolvedValue(undefined),
+  modelsSetCommand: vi.fn().mockResolvedValue(undefined),
+  modelsAliasesListCommand: vi.fn().mockResolvedValue(undefined),
+  modelsAuthListCommand: vi.fn().mockResolvedValue(undefined),
   modelsAuthLoginCommand: vi.fn().mockResolvedValue(undefined),
-  modelsAuthPasteTokenCommand: vi.fn().mockResolvedValue(undefined),
+  modelsAuthLogoutCommand: vi.fn().mockResolvedValue(undefined),
+  modelsAuthOrderUpdateCommand: vi.fn().mockResolvedValue(undefined),
   modelsAuthSetupTokenCommand: vi.fn().mockResolvedValue(undefined),
+  modelsAccountsListCommand: vi.fn().mockResolvedValue(undefined),
+  modelsAccountsLoginCommand: vi.fn().mockResolvedValue(undefined),
+  modelsAccountsUpdateDefaultCommand: vi.fn().mockResolvedValue(undefined),
 }));
 
-const {
-  modelsAuthAddCommand,
-  modelsAuthLoginCommand,
-  modelsAuthPasteTokenCommand,
-  modelsAuthSetupTokenCommand,
-  modelsStatusCommand,
-} = mocks;
-
-vi.mock("../commands/models.js", () => ({
-  modelsStatusCommand: mocks.modelsStatusCommand,
-  modelsAliasesAddCommand: mocks.noopAsync,
-  modelsAliasesListCommand: mocks.noopAsync,
-  modelsAliasesRemoveCommand: mocks.noopAsync,
-  modelsAuthAddCommand: mocks.noopAsync,
-  modelsAuthLoginCommand: mocks.modelsAuthLoginCommand,
-  modelsAuthOrderClearCommand: mocks.noopAsync,
-  modelsAuthOrderGetCommand: mocks.noopAsync,
-  modelsAuthOrderSetCommand: mocks.noopAsync,
-  modelsAuthPasteTokenCommand: mocks.noopAsync,
-  modelsAuthSetupTokenCommand: mocks.noopAsync,
-  modelsFallbacksAddCommand: mocks.noopAsync,
-  modelsFallbacksClearCommand: mocks.noopAsync,
-  modelsFallbacksListCommand: mocks.noopAsync,
-  modelsFallbacksRemoveCommand: mocks.noopAsync,
-  modelsImageFallbacksAddCommand: mocks.noopAsync,
-  modelsImageFallbacksClearCommand: mocks.noopAsync,
-  modelsImageFallbacksListCommand: mocks.noopAsync,
-  modelsImageFallbacksRemoveCommand: mocks.noopAsync,
-  modelsListCommand: mocks.noopAsync,
-  modelsScanCommand: mocks.noopAsync,
-  modelsSetCommand: mocks.noopAsync,
-  modelsSetImageCommand: mocks.noopAsync,
-}));
-vi.mock("../commands/models/list.js", () => ({
-  modelsListCommand: mocks.noopAsync,
-  modelsStatusCommand: mocks.modelsStatusCommand,
-}));
 vi.mock("../commands/models/list.list-command.js", () => ({
-  modelsListCommand: mocks.noopAsync,
+  modelsListCommand: mocks.modelsListCommand,
 }));
 vi.mock("../commands/models/list.status-command.js", () => ({
   modelsStatusCommand: mocks.modelsStatusCommand,
 }));
+// mock-isolation: Observe auth command routing without invoking interactive provider sign-in.
 vi.mock("../commands/models/auth.js", () => ({
-  modelsAuthAddCommand: mocks.modelsAuthAddCommand,
   modelsAuthLoginCommand: mocks.modelsAuthLoginCommand,
-  modelsAuthPasteTokenCommand: mocks.modelsAuthPasteTokenCommand,
   modelsAuthSetupTokenCommand: mocks.modelsAuthSetupTokenCommand,
 }));
-vi.mock("../commands/models/auth-order.js", () => ({
-  modelsAuthOrderClearCommand: mocks.noopAsync,
-  modelsAuthOrderGetCommand: mocks.noopAsync,
-  modelsAuthOrderSetCommand: mocks.noopAsync,
+vi.mock("../commands/models/auth-list.js", () => ({
+  modelsAuthListCommand: mocks.modelsAuthListCommand,
 }));
+vi.mock("../commands/models/accounts.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../commands/models/accounts.js")>()),
+  modelsAccountsListCommand: mocks.modelsAccountsListCommand,
+  modelsAccountsLoginCommand: mocks.modelsAccountsLoginCommand,
+  modelsAccountsUpdateDefaultCommand: mocks.modelsAccountsUpdateDefaultCommand,
+}));
+vi.mock("../commands/models/auth-logout.js", () => ({
+  modelsAuthLogoutCommand: mocks.modelsAuthLogoutCommand,
+}));
+vi.mock("../commands/models/auth-order.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../commands/models/auth-order.js")>()),
+  modelsAuthOrderUpdateCommand: mocks.modelsAuthOrderUpdateCommand,
+}));
+// mock-isolation: Observe alias command routing without reading stored model configuration.
 vi.mock("../commands/models/aliases.js", () => ({
-  modelsAliasesAddCommand: mocks.noopAsync,
-  modelsAliasesListCommand: mocks.noopAsync,
-  modelsAliasesRemoveCommand: mocks.noopAsync,
+  modelsAliasesListCommand: mocks.modelsAliasesListCommand,
 }));
-vi.mock("../commands/models/fallbacks.js", () => ({
-  modelsFallbacksAddCommand: mocks.noopAsync,
-  modelsFallbacksClearCommand: mocks.noopAsync,
-  modelsFallbacksListCommand: mocks.noopAsync,
-  modelsFallbacksRemoveCommand: mocks.noopAsync,
-}));
-vi.mock("../commands/models/image-fallbacks.js", () => ({
-  modelsImageFallbacksAddCommand: mocks.noopAsync,
-  modelsImageFallbacksClearCommand: mocks.noopAsync,
-  modelsImageFallbacksListCommand: mocks.noopAsync,
-  modelsImageFallbacksRemoveCommand: mocks.noopAsync,
-}));
-vi.mock("../commands/models/scan.js", () => ({
-  modelsScanCommand: mocks.noopAsync,
-}));
-vi.mock("../commands/models/set.js", () => ({
-  modelsSetCommand: mocks.noopAsync,
-}));
-vi.mock("../commands/models/set-image.js", () => ({
-  modelsSetImageCommand: mocks.noopAsync,
-}));
+// mock-isolation: Observe CLI routing without changing stored model configuration.
+vi.mock("../commands/models/set.js", () => ({ modelsSetCommand: mocks.modelsSetCommand }));
 
 describe("models cli", () => {
-  beforeEach(() => {
-    modelsAuthAddCommand.mockClear();
-    modelsAuthLoginCommand.mockClear();
-    modelsAuthPasteTokenCommand.mockClear();
-    modelsAuthSetupTokenCommand.mockClear();
-    modelsStatusCommand.mockClear();
-  });
+  afterEach(() => vi.restoreAllMocks());
+  beforeEach(() => vi.clearAllMocks());
 
-  function createProgram() {
-    const program = new Command();
-    registerModelsCli(program);
-    return program;
-  }
+  const register = (program: Command) => registerModelsCli(program.enablePositionalOptions());
+  const runModelsCommand = (argv: string[] | string) =>
+    runRegisteredCli({ register, argv: typeof argv === "string" ? argv.split(" ") : argv });
 
-  async function runModelsCommand(args: string[]) {
-    await runRegisteredCli({
-      register: registerModelsCli as (program: Command) => void,
-      argv: args,
-    });
-  }
-
-  it("registers github-copilot login command", async () => {
-    const program = createProgram();
-    const models = program.commands.find((cmd) => cmd.name() === "models");
-    expect(models).toBeTruthy();
-
-    const auth = models?.commands.find((cmd) => cmd.name() === "auth");
-    expect(auth).toBeTruthy();
-
-    const login = auth?.commands.find((cmd) => cmd.name() === "login-github-copilot");
-    expect(login).toBeTruthy();
-
-    await program.parseAsync(
-      ["models", "auth", "--agent", "poe", "login-github-copilot", "--yes"],
-      { from: "user" },
-    );
-
-    expect(modelsAuthLoginCommand).toHaveBeenCalledTimes(1);
-    expect(modelsAuthLoginCommand).toHaveBeenCalledWith(
-      expect.objectContaining({
-        provider: "github-copilot",
-        method: "device",
-        yes: true,
-        agent: "poe",
-      }),
-      expect.any(Object),
-    );
-  });
-
-  it.each([
-    { label: "status flag", args: ["models", "status", "--agent", "poe"] },
-    { label: "parent flag", args: ["models", "--agent", "poe", "status"] },
-  ])("passes --agent to models status ($label)", async ({ args }) => {
-    await runModelsCommand(args);
-    expect(modelsStatusCommand).toHaveBeenCalledWith(
-      expect.objectContaining({ agent: "poe" }),
-      expect.any(Object),
-    );
-  });
-
-  it.each([
-    {
-      label: "add",
-      args: ["models", "auth", "--agent", "poe", "add"],
-      command: modelsAuthAddCommand,
-      expected: { agent: "poe" },
-    },
-    {
-      label: "login",
-      args: ["models", "auth", "--agent", "poe", "login", "--provider", "openai-codex"],
-      command: modelsAuthLoginCommand,
-      expected: { agent: "poe", provider: "openai-codex" },
-    },
-    {
-      label: "setup-token",
-      args: ["models", "auth", "--agent", "poe", "setup-token", "--provider", "anthropic"],
-      command: modelsAuthSetupTokenCommand,
-      expected: { agent: "poe", provider: "anthropic" },
-    },
-    {
-      label: "paste-token",
-      args: ["models", "auth", "--agent", "poe", "paste-token", "--provider", "anthropic"],
-      command: modelsAuthPasteTokenCommand,
-      expected: { agent: "poe", provider: "anthropic" },
-    },
-    {
-      label: "login-github-copilot",
-      args: ["models", "auth", "--agent", "poe", "login-github-copilot", "--yes"],
-      command: modelsAuthLoginCommand,
-      expected: { agent: "poe", provider: "github-copilot", method: "device", yes: true },
-    },
-  ])("passes parent --agent to models auth $label", async ({ args, command, expected }) => {
-    await runModelsCommand(args);
-
+  function expectCommandOptions(
+    command: ReturnType<typeof vi.fn>,
+    expected: Record<string, unknown>,
+  ) {
     expect(command).toHaveBeenCalledWith(expect.objectContaining(expected), expect.any(Object));
+  }
+
+  async function detectJsonOutput(argv: string) {
+    const args = argv.split(" ");
+    const program = new Command();
+    register(program);
+    let detected: boolean | undefined;
+    program.hook("preAction", (_command, actionCommand) => {
+      detected = isCommandJsonOutputMode(actionCommand, process.argv);
+    });
+    const originalArgv = process.argv;
+    process.argv = ["node", "openclaw", ...args];
+    try {
+      await program.parseAsync(args, { from: "user" });
+    } finally {
+      process.argv = originalArgv;
+    }
+    return detected;
+  }
+
+  it.each(["--json", "--status-json"])(
+    "declares and forwards %s as machine output",
+    async (flag) => {
+      expect(await detectJsonOutput(`models ${flag}`)).toBe(true);
+      expectCommandOptions(mocks.modelsStatusCommand, { json: true });
+    },
+  );
+
+  it("does not apply the parent status alias to a child action", async () => {
+    expect(await detectJsonOutput("models --status-json list")).toBe(false);
+  });
+
+  it.each([
+    ["models --status-json auth list --provider --json", "--json", false],
+    ["models auth list --json --provider --plain", "--plain", true],
+  ] as const)("classifies %s by its actual Commander role", async (args, provider, json) => {
+    expect(await detectJsonOutput(args)).toBe(json);
+    expectCommandOptions(mocks.modelsAuthListCommand, { provider, json });
+  });
+
+  it("does not declare plain after argv terminator as plain machine output", () => {
+    expect(
+      isModelsPlainMachineOutput(["node", "openclaw", "models", "list", "--", "--plain"]),
+    ).toBe(false);
+  });
+
+  it("does not turn plain output into JSON failure envelope", async () => {
+    expect(await detectJsonOutput("models aliases list --plain")).toBe(false);
+  });
+
+  const provider = { provider: "anthropic" };
+  const authCase = (
+    args: string,
+    command: keyof typeof mocks,
+    expected: Record<string, unknown> = provider,
+  ) => ({ args, command, expected });
+  it.each([
+    authCase("--agent poe logout openai:manual --yes", "modelsAuthLogoutCommand", {
+      profileId: "openai:manual",
+      yes: true,
+    }),
+    authCase("--agent poe setup-token --provider anthropic", "modelsAuthSetupTokenCommand"),
+    authCase("--agent poe login-github-copilot --yes", "modelsAuthLoginCommand", {
+      provider: "github-copilot",
+      method: "device",
+      yes: true,
+    }),
+    authCase(
+      "order set --provider anthropic anthropic:first anthropic:second --agent poe",
+      "modelsAuthOrderUpdateCommand",
+      { ...provider, order: ["anthropic:first", "anthropic:second"] },
+    ),
+    authCase("order clear --provider anthropic --agent poe", "modelsAuthOrderUpdateCommand", {
+      ...provider,
+      order: null,
+    }),
+  ])("passes parent or leaf --agent to models auth $args", async ({ args, command, expected }) => {
+    await runModelsCommand(`models auth ${args}`);
+    expectCommandOptions(mocks[command], { agent: "poe", ...expected });
+  });
+
+  it("maps --device-code and rejects a conflicting --method as an expected error", async () => {
+    await runModelsCommand("models auth login --provider openai --device-code");
+    expectCommandOptions(mocks.modelsAuthLoginCommand, {
+      provider: "openai",
+      method: "device-code",
+    });
+    const conflict = runModelsCommand("models auth login --device-code --method password");
+    await expect(conflict).rejects.toMatchObject({ name: "ExpectedCliError" });
+  });
+
+  it.each([
+    [
+      "models --agent poe set anthropic/claude-sonnet-4-6",
+      "Remove --agent",
+      mocks.modelsSetCommand,
+    ],
+    [
+      "models --agent other-person accounts list",
+      "does not support --agent",
+      mocks.modelsAccountsListCommand,
+    ],
+  ] as const)("rejects unsupported agent scope: %s", async (args, message, command) => {
+    const error = vi.spyOn(defaultRuntime, "error").mockImplementation(() => {});
+    const exit = vi.spyOn(defaultRuntime, "exit").mockImplementation((code) => {
+      throw new ExitError(code);
+    });
+    await expect(runModelsCommand(args)).rejects.toMatchObject({ code: 1 });
+    expect(error).toHaveBeenCalledWith(expect.stringContaining(message));
+    expect(exit).toHaveBeenCalledExactlyOnceWith(1);
+    expect(command).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["models --agent other-person fallbacks list", "does not support --agent"],
+    ["models --agent other-person image-fallbacks list", "does not support --agent"],
+  ] as const)("rejects unsupported agent scope: %s", async (args, message) => {
+    const error = vi.spyOn(defaultRuntime, "error").mockImplementation(() => {});
+    const exit = vi.spyOn(defaultRuntime, "exit").mockImplementation((code) => {
+      throw new ExitError(code);
+    });
+    await expect(runModelsCommand(args)).rejects.toMatchObject({ code: 1 });
+    expect(error).toHaveBeenCalledWith(expect.stringContaining(message));
+    expect(exit).toHaveBeenCalledExactlyOnceWith(1);
+  });
+
+  it("selects the image model field for set-image", async () => {
+    await runModelsCommand("models set-image openai/gpt-image-1");
+    expect(mocks.modelsSetCommand).toHaveBeenCalledWith(
+      "openai/gpt-image-1",
+      defaultRuntime,
+      "imageModel",
+    );
   });
 
   it("shows help for models auth without error exit", async () => {
     const program = new Command();
     program.exitOverride();
-    program.configureOutput({
-      writeOut: () => {},
-      writeErr: () => {},
-    });
+    program.configureOutput({ writeOut: () => {}, writeErr: () => {} });
     registerModelsCli(program);
 
+    const originalExitCode = process.exitCode;
+    process.exitCode = undefined;
     try {
-      await program.parseAsync(["models", "auth"], { from: "user" });
-      expect.fail("expected help to exit");
-    } catch (err) {
-      const error = err as { exitCode?: number };
-      expect(error.exitCode).toBe(0);
+      await expect(program.parseAsync(["models", "auth"], { from: "user" })).rejects.toMatchObject({
+        exitCode: 0,
+      });
+    } finally {
+      process.exitCode = originalExitCode;
     }
   });
+
+  it.each([
+    "add",
+    "activate",
+    "logout",
+    "login",
+    "setup-token",
+    "paste-token",
+    "paste-api-key",
+    "login-github-copilot",
+    "order set",
+    "order clear",
+  ])("describes agent selection in auth %s help", async (subcommand) => {
+    let output = "";
+    const program = new Command()
+      .enablePositionalOptions()
+      .exitOverride()
+      .configureOutput({ writeOut: (text) => (output += text), writeErr: () => {} });
+    registerModelsCli(program);
+    const originalExitCode = process.exitCode;
+    try {
+      await expect(
+        program.parseAsync(["models", "auth", ...subcommand.split(" "), "--help"], {
+          from: "user",
+        }),
+      ).rejects.toMatchObject({ exitCode: 0 });
+      expect(output.replace(/\s+/g, " ")).toContain(
+        "Agent id (default: the only configured agent; required when multiple agents are configured)",
+      );
+    } finally {
+      process.exitCode = originalExitCode;
+    }
+  });
+
+  it.each([
+    ["use personal-account", { action: "use", authProfileId: "personal-account" }],
+    ["clear-default anthropic", { action: "clear-default", provider: "anthropic" }],
+  ] as const)("resolves personal-account Gateway options for %s", async (args, expected) => {
+    const flags =
+      "--url wss://accounts.example --token-file /tmp/gateway-token --password-file /tmp/gateway-password --timeout 45000 --json".split(
+        " ",
+      );
+    await runModelsCommand(["models", "accounts", ...flags, ...args.split(" ")]);
+    expectCommandOptions(mocks.modelsAccountsUpdateDefaultCommand, {
+      ...expected,
+      url: "wss://accounts.example",
+      tokenFile: "/tmp/gateway-token",
+      passwordFile: "/tmp/gateway-password",
+      timeout: "45000",
+      json: true,
+    });
+  });
+
+  it("lets explicit leaf options override the account group and inherits models JSON", async () => {
+    await runModelsCommand(
+      "models --json accounts --port 19001 --timeout 45000 list --port 19002 --timeout 9000",
+    );
+    expectCommandOptions(mocks.modelsAccountsListCommand, {
+      port: "19002",
+      timeout: "9000",
+      json: true,
+    });
+  });
+
+  it.each(["--token", "--profile-id"])(
+    "does not accept personal secret or identity option %s",
+    async (flag) => {
+      const writeErr = vi.fn();
+      const program = new Command()
+        .enablePositionalOptions()
+        .exitOverride()
+        .configureOutput({ writeErr });
+      registerModelsCli(program);
+      await expect(
+        program.parseAsync(["models", "accounts", "login", "openai", flag, "not-an-input"], {
+          from: "user",
+        }),
+      ).rejects.toMatchObject({ code: "commander.unknownOption", exitCode: 1 });
+      expect(writeErr).toHaveBeenCalledWith(expect.stringContaining(`unknown option '${flag}'`));
+      expect(mocks.modelsAccountsLoginCommand).not.toHaveBeenCalled();
+    },
+  );
 });

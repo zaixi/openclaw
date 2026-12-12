@@ -1,25 +1,30 @@
+import { resolveMediaUnderstandingString } from "../../packages/media-understanding-common/src/openai-compatible-video.js";
+import type { AudioTranscriptionResult } from "../../packages/media-understanding-common/src/types.js";
+import { OPENAI_AUDIO_TRANSCRIPTIONS_API } from "./openai-audio-api.js";
+// OpenAI-compatible audio transcription adapter for providers exposing the
+// /audio/transcriptions API shape.
 import {
   assertOkOrThrowHttpError,
   buildAudioTranscriptionFormData,
+  buildOpenAiCompatibleAuthHeaders,
   postTranscriptionRequest,
+  readProviderJsonObjectResponse,
   resolveProviderHttpRequestConfig,
   requireTranscriptionText,
 } from "./shared.js";
-import type { AudioTranscriptionRequest, AudioTranscriptionResult } from "./types.js";
+import type { AudioTranscriptionRequest } from "./types.js";
 
-type OpenAiCompatibleAudioParams = AudioTranscriptionRequest & {
-  defaultBaseUrl: string;
-  defaultModel: string;
-  provider?: string;
-};
-
-function resolveModel(model: string | undefined, fallback: string): string {
-  const trimmed = model?.trim();
-  return trimmed || fallback;
-}
-
+/** Sends an OpenAI-compatible audio transcription request and returns validated text output. */
 export async function transcribeOpenAiCompatibleAudio(
-  params: OpenAiCompatibleAudioParams,
+  params: AudioTranscriptionRequest & {
+    defaultBaseUrl: string;
+    defaultModel: string;
+    provider?: string;
+    /** Form field that carries `language`; some models take a `languages[]` list instead. */
+    languageField?: "language" | "languages[]";
+    /** Explicitly request JSON when the endpoint's default format is incompatible. */
+    responseFormat?: "json";
+  },
 ): Promise<AudioTranscriptionResult> {
   const fetchFn = params.fetchFn ?? fetch;
   const { baseUrl, allowPrivateNetwork, headers, dispatcherPolicy } =
@@ -28,25 +33,25 @@ export async function transcribeOpenAiCompatibleAudio(
       defaultBaseUrl: params.defaultBaseUrl,
       headers: params.headers,
       request: params.request,
-      defaultHeaders: {
-        authorization: `Bearer ${params.apiKey}`,
-      },
+      defaultHeaders: buildOpenAiCompatibleAuthHeaders(params),
       provider: params.provider,
-      api: "openai-audio-transcriptions",
+      api: OPENAI_AUDIO_TRANSCRIPTIONS_API,
       capability: "audio",
       transport: "media-understanding",
     });
   const url = `${baseUrl}/audio/transcriptions`;
 
-  const model = resolveModel(params.model, params.defaultModel);
+  const model = resolveMediaUnderstandingString(params.model, params.defaultModel);
+  // Keep multipart construction centralized so provider tests cover filename and MIME behavior.
   const form = buildAudioTranscriptionFormData({
     buffer: params.buffer,
     fileName: params.fileName,
     mime: params.mime,
     fields: {
       model,
-      language: params.language,
+      [params.languageField ?? "language"]: params.language,
       prompt: params.prompt,
+      response_format: params.responseFormat,
     },
   });
 
@@ -55,6 +60,7 @@ export async function transcribeOpenAiCompatibleAudio(
     headers,
     body: form,
     timeoutMs: params.timeoutMs,
+    ...(params.signal ? { signal: params.signal } : {}),
     fetchFn,
     pinDns: false,
     allowPrivateNetwork,
@@ -62,9 +68,11 @@ export async function transcribeOpenAiCompatibleAudio(
   });
 
   try {
-    await assertOkOrThrowHttpError(res, "Audio transcription failed");
+    await assertOkOrThrowHttpError(res, "Audio transcription failed", { requestHeaders: headers });
 
-    const payload = (await res.json()) as { text?: string };
+    const payload = await readProviderJsonObjectResponse(res, "Audio transcription failed", {
+      requestHeaders: headers,
+    });
     const text = requireTranscriptionText(
       payload.text,
       "Audio transcription response missing text",

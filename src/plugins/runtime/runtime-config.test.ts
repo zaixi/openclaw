@@ -1,79 +1,81 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { OpenClawConfig } from "../../config/types.openclaw.js";
+// Runtime config tests cover plugin runtime config normalization and lookup.
+import { expectDefined } from "@openclaw/normalization-core";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { enqueueSessionEventForHost } from "../../auto-reply/reply/session-event-handoff.js";
+import {
+  createConfigResolutionFacts,
+  getResolvedConfigEnvSecretRef,
+  setConfigResolutionFacts,
+} from "../../config/resolution-facts.js";
+import {
+  clearRuntimeConfigSnapshot,
+  setRuntimeConfigSnapshot,
+} from "../../config/runtime-snapshot.js";
 
-const getRuntimeConfigMock = vi.fn();
 const mutateConfigFileMock = vi.fn();
 const replaceConfigFileMock = vi.fn();
-const logWarnMock = vi.fn();
-
-vi.mock("../../config/config.js", () => ({
-  getRuntimeConfig: () => getRuntimeConfigMock(),
-}));
 
 vi.mock("../../config/mutate.js", () => ({
   mutateConfigFile: (...args: unknown[]) => mutateConfigFileMock(...args),
   replaceConfigFile: (...args: unknown[]) => replaceConfigFileMock(...args),
 }));
 
-vi.mock("../../logger.js", () => ({
-  logWarn: (...args: unknown[]) => logWarnMock(...args),
-}));
+const { createRuntimeBase } = await import("./runtime-base.js");
 
-const { createRuntimeConfig } = await import("./runtime-config.js");
-const deprecatedConfigCode = "runtime-config-load-write";
-
-describe("createRuntimeConfig", () => {
+describe("plugin runtime config", () => {
+  afterEach(() => clearRuntimeConfigSnapshot());
   beforeEach(() => {
-    getRuntimeConfigMock.mockReset();
     mutateConfigFileMock.mockReset();
     replaceConfigFileMock.mockReset();
-    logWarnMock.mockClear();
-    getRuntimeConfigMock.mockReturnValue({ plugins: {} });
-    mutateConfigFileMock.mockResolvedValue({ previousHash: null, nextHash: "next" });
-    replaceConfigFileMock.mockResolvedValue({ previousHash: null, nextHash: "next" });
+    setRuntimeConfigSnapshot({ plugins: {} });
   });
 
-  it("reads config from the runtime snapshot for current and deprecated loadConfig", () => {
+  it("reads config from the runtime snapshot", () => {
     const runtimeConfig = { plugins: { entries: {} } };
-    getRuntimeConfigMock.mockReturnValue(runtimeConfig);
-    const configApi = createRuntimeConfig();
+    setRuntimeConfigSnapshot(runtimeConfig);
 
-    expect(configApi.current()).toBe(runtimeConfig);
-    expect(configApi.loadConfig()).toBe(runtimeConfig);
-    expect(getRuntimeConfigMock).toHaveBeenCalledTimes(2);
-    expect(logWarnMock).toHaveBeenCalledWith(
-      `plugin runtime config.loadConfig() is deprecated (${deprecatedConfigCode}); use config.current().`,
-    );
+    expect(createRuntimeBase(enqueueSessionEventForHost).config.current()).toBe(runtimeConfig);
   });
 
-  it("routes deprecated writeConfigFile through replaceConfigFile with afterWrite", async () => {
-    const configApi = createRuntimeConfig();
-    const nextConfig = { plugins: { entries: {} } } as OpenClawConfig;
-
-    await configApi.writeConfigFile(nextConfig);
-
-    expect(logWarnMock).toHaveBeenCalledWith(
-      `plugin runtime config.writeConfigFile() is deprecated (${deprecatedConfigCode}); use config.mutateConfigFile(...) or config.replaceConfigFile(...).`,
+  it("clones mutable config without losing its resolved secret facts", () => {
+    const runtimeConfig = { env: { vars: { FIXTURE_API_KEY: "synthetic-key" } } };
+    const configPath = "env.vars.FIXTURE_API_KEY";
+    setConfigResolutionFacts(
+      runtimeConfig,
+      createConfigResolutionFacts(
+        [],
+        new Map(),
+        undefined,
+        new Map([[configPath, "FIXTURE_API_KEY"]]),
+      ),
     );
-    expect(replaceConfigFileMock).toHaveBeenCalledWith({
-      nextConfig,
-      afterWrite: { mode: "auto" },
-      writeOptions: undefined,
+    setRuntimeConfigSnapshot(runtimeConfig);
+
+    const cloned = createRuntimeBase(enqueueSessionEventForHost).config.current({ clone: true });
+    expectDefined(cloned.env?.vars, "cloned config variables").FIXTURE_API_KEY = "changed";
+
+    expect(runtimeConfig.env.vars.FIXTURE_API_KEY).toBe("synthetic-key");
+    expect(getResolvedConfigEnvSecretRef(cloned, configPath)).toEqual({
+      source: "env",
+      provider: "default",
+      id: "FIXTURE_API_KEY",
     });
   });
 
-  it("preserves explicit afterWrite intent for deprecated writeConfigFile", async () => {
-    const configApi = createRuntimeConfig();
-    const nextConfig = { plugins: { entries: {} } } as OpenClawConfig;
+  it("exposes canonical mutation helpers", async () => {
+    mutateConfigFileMock.mockResolvedValue({ result: "updated" });
+    replaceConfigFileMock.mockResolvedValue({ persistedHash: "hash" });
+    const configApi = createRuntimeBase(enqueueSessionEventForHost).config;
+    const mutateParams = { mutate: vi.fn() };
+    const replaceParams = { nextConfig: { plugins: {} } };
 
-    await configApi.writeConfigFile(nextConfig, {
-      afterWrite: { mode: "none", reason: "test-controlled" },
+    await expect(configApi.mutateConfigFile(mutateParams as never)).resolves.toEqual({
+      result: "updated",
     });
-
-    expect(replaceConfigFileMock).toHaveBeenCalledWith({
-      nextConfig,
-      afterWrite: { mode: "none", reason: "test-controlled" },
-      writeOptions: { afterWrite: { mode: "none", reason: "test-controlled" } },
+    await expect(configApi.replaceConfigFile(replaceParams as never)).resolves.toEqual({
+      persistedHash: "hash",
     });
+    expect(mutateConfigFileMock).toHaveBeenCalledWith(mutateParams);
+    expect(replaceConfigFileMock).toHaveBeenCalledWith(replaceParams);
   });
 });

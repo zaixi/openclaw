@@ -1,13 +1,27 @@
 import { createScopedDmSecurityResolver } from "openclaw/plugin-sdk/channel-config-helpers";
-import { createOpenProviderConfiguredRouteWarningCollector } from "openclaw/plugin-sdk/channel-policy";
-import type { ResolvedDiscordAccount } from "./accounts.js";
-import type { ChannelPlugin } from "./channel-api.js";
+import type { ChannelPlugin } from "openclaw/plugin-sdk/channel-core";
+import { identityEntryAuthenticationClassifier } from "openclaw/plugin-sdk/channel-ingress-runtime";
+import {
+  createConditionalWarningCollector,
+  createOpenProviderConfiguredRouteWarningCollector,
+} from "openclaw/plugin-sdk/channel-policy";
+import {
+  resolveDiscordAccountAllowFrom,
+  resolveDiscordAccountDmPolicy,
+  type ResolvedDiscordAccount,
+} from "./accounts.js";
+import { discordIngressIdentity } from "./monitor/ingress-identity.js";
 
 const resolveDiscordDmPolicy = createScopedDmSecurityResolver<ResolvedDiscordAccount>({
   channelKey: "discord",
-  resolvePolicy: (account) => account.config.dm?.policy,
-  resolveAllowFrom: (account) => account.config.dm?.allowFrom,
-  allowFromPathSuffix: "dm.",
+  resolvePolicy: (account) => account.config.dmPolicy,
+  resolveAllowFrom: (account) => account.config.allowFrom,
+  resolveAccess: ({ cfg, account }) => ({
+    dmPolicy: resolveDiscordAccountDmPolicy({ cfg, accountId: account.accountId }),
+    allowFrom: resolveDiscordAccountAllowFrom({ cfg, accountId: account.accountId }),
+  }),
+  policyPathSuffix: "dmPolicy",
+  classifyEntryAuthentication: identityEntryAuthenticationClassifier(discordIngressIdentity),
   normalizeEntry: (raw) =>
     raw
       .trim()
@@ -35,18 +49,14 @@ const collectDiscordSecurityWarnings =
     },
   });
 
-let discordSecurityAuditModulePromise:
-  | Promise<typeof import("./security-audit.runtime.js")>
-  | undefined;
-
-async function loadDiscordSecurityAuditModule() {
-  discordSecurityAuditModulePromise ??= import("./security-audit.runtime.js");
-  return await discordSecurityAuditModulePromise;
-}
-
 export const discordSecurityAdapter = {
   resolveDmPolicy: resolveDiscordDmPolicy,
-  collectWarnings: collectDiscordSecurityWarnings,
+  collectWarnings: createConditionalWarningCollector.findings({
+    collectWarnings: collectDiscordSecurityWarnings,
+    checkId: "channels.discord.groups.open",
+    severity: "warn",
+    title: "Discord security warning",
+  }),
   collectAuditFindings: async (params) =>
-    (await loadDiscordSecurityAuditModule()).collectDiscordSecurityAuditFindings(params),
+    (await import("./security-audit.js")).collectDiscordSecurityAuditFindings(params),
 } satisfies NonNullable<ChannelPlugin<ResolvedDiscordAccount>["security"]>;

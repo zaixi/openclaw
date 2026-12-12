@@ -1,13 +1,33 @@
+// Prompt tests cover CLI prompt input handling and cancellation behavior.
 import readline from "node:readline/promises";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { isYes, setVerbose, setYes } from "../globals.js";
-import { promptYesNo } from "./prompt.js";
+import { PromptInputClosedError, promptYesNo } from "./prompt.js";
 
 const readlineState = vi.hoisted(() => {
   const question = vi.fn(async () => "");
   const close = vi.fn();
-  const createInterface = vi.fn(() => ({ question, close }));
-  return { question, close, createInterface };
+  const listeners = new Map<string, Set<() => void>>();
+  const once = (event: string, listener: () => void) => {
+    const current = listeners.get(event) ?? new Set<() => void>();
+    current.add(listener);
+    listeners.set(event, current);
+  };
+  const off = (event: string, listener: () => void) => {
+    listeners.get(event)?.delete(listener);
+  };
+  const emit = (event: string) => {
+    const current = [...(listeners.get(event) ?? [])];
+    listeners.delete(event);
+    for (const listener of current) {
+      listener();
+    }
+  };
+  const resetListeners = () => {
+    listeners.clear();
+  };
+  const createInterface = vi.fn(() => ({ question, close, once, off }));
+  return { question, close, createInterface, emit, resetListeners };
 });
 
 vi.mock("node:readline/promises", () => ({
@@ -21,6 +41,7 @@ beforeEach(() => {
   readlineState.question.mockResolvedValue("");
   readlineState.close.mockClear();
   readlineState.createInterface.mockClear();
+  readlineState.resetListeners();
 });
 
 describe("promptYesNo", () => {
@@ -35,7 +56,7 @@ describe("promptYesNo", () => {
   it("asks the question and respects default", async () => {
     setYes(false);
     setVerbose(false);
-    expect(readline).toBeTruthy();
+    expect(readline.createInterface).toBe(readlineState.createInterface);
     readlineState.question.mockResolvedValueOnce("");
     const resultDefaultYes = await promptYesNo("Continue?", true);
     expect(resultDefaultYes).toBe(true);
@@ -47,5 +68,18 @@ describe("promptYesNo", () => {
     readlineState.question.mockResolvedValueOnce("y");
     const resultYes = await promptYesNo("Continue?", false);
     expect(resultYes).toBe(true);
+  });
+
+  it("rejects when input closes before an answer is received", async () => {
+    const answer = Promise.withResolvers<string>();
+    readlineState.question.mockReturnValueOnce(answer.promise);
+
+    const result = promptYesNo("Continue?", true);
+    const rejected = expect(result).rejects.toThrow(PromptInputClosedError);
+    readlineState.emit("close");
+    answer.resolve("y");
+
+    await rejected;
+    expect(readlineState.close).toHaveBeenCalledTimes(1);
   });
 });

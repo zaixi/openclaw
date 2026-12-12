@@ -1,746 +1,623 @@
+// Owns CLI plugin installation and the shipped local/npm hook-pack fallback.
 import fs from "node:fs";
-import { collectChannelDoctorStaleConfigMutations } from "../commands/doctor/shared/channel-doctor.js";
-import { readConfigFileSnapshot } from "../config/config.js";
+import { isRecord } from "@openclaw/normalization-core/record-coerce";
+import { uniqueStrings } from "@openclaw/normalization-core/string-normalization";
+import { readInstallPolicyWarningErrorDetails } from "../../packages/gateway-protocol/src/install-policy-warning-error-details.js";
+import type {
+  PluginsInstallParams,
+  PluginsInstallResult,
+} from "../../packages/gateway-protocol/src/schema/plugins.js";
+import { terminalText } from "../../packages/terminal-core/src/safe-text.js";
+import { theme } from "../../packages/terminal-core/src/theme.js";
+import { assertConfigWriteAllowedInCurrentMode, replaceConfigFile } from "../config/config.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
-import { installHooksFromNpmSpec, installHooksFromPath } from "../hooks/install.js";
+import { stageHookInstall } from "../hooks/install-record-transaction.js";
+import {
+  HOOK_INSTALL_ERROR_CODE,
+  installHooksFromNpmSpec,
+  installHooksFromPath,
+  type InstallHooksResult,
+} from "../hooks/install.js";
+import type { HookInstallUpdate } from "../hooks/installs.js";
 import { resolveArchiveKind } from "../infra/archive.js";
-import { parseClawHubPluginSpec } from "../infra/clawhub.js";
 import { formatErrorMessage } from "../infra/errors.js";
-import { type BundledPluginSource, findBundledPluginSource } from "../plugins/bundled-sources.js";
-import { installPluginFromClawHub } from "../plugins/clawhub.js";
-import { resolveDefaultPluginExtensionsDir } from "../plugins/install-paths.js";
-import type { InstallSafetyOverrides } from "../plugins/install-security-scan.js";
 import {
-  PLUGIN_INSTALL_ERROR_CODE,
-  installPluginFromNpmSpec,
-  installPluginFromPath,
-} from "../plugins/install.js";
+  requestDeferredPackageDirInstall,
+  resolvePackageDirInstallTransaction,
+} from "../infra/install-package-dir.js";
+import { buildNpmResolutionFields } from "../infra/npm-registry-spec.js";
+import { CLAWHUB_INSTALL_ERROR_CODE } from "../plugins/clawhub.js";
 import {
-  installPluginFromMarketplace,
-  resolveMarketplaceInstallShortcut,
-} from "../plugins/marketplace.js";
-import { tracePluginLifecyclePhaseAsync } from "../plugins/plugin-lifecycle-trace.js";
-import { validateJsonSchemaValue } from "../plugins/schema-validator.js";
-import { defaultRuntime } from "../runtime.js";
-import { theme } from "../terminal/theme.js";
-import { shortenHomePath } from "../utils.js";
-import { looksLikeLocalInstallSpec } from "./install-spec.js";
-import { resolvePinnedNpmInstallRecordForCli } from "./npm-resolution.js";
-import {
-  resolvePluginInstallInvalidConfigPolicy,
+  loadConfigForInstall,
   resolvePluginInstallRequestContext,
-  type PluginInstallRequestContext,
-} from "./plugin-install-config-policy.js";
+  PluginInstallConfigError,
+  resolveFullyBlockedConfigMutationReason,
+  type ConfigSnapshotForInstallExecution,
+} from "../plugins/install-config.js";
+import { PLUGIN_INSTALL_ERROR_CODE } from "../plugins/install.js";
+import { PluginInstallPersistedError } from "../plugins/lifecycle.js";
+import { ManagedPluginLifecycleError } from "../plugins/management-lifecycle-error.js";
+import { installManagedPlugin } from "../plugins/management-mutations.js";
 import {
-  resolveBundledInstallPlanBeforeNpm,
-  resolveBundledInstallPlanForNpmFailure,
-} from "./plugin-install-plan.js";
+  hasPluginLifecycleLease,
+  withPluginLifecycleLease,
+} from "../plugins/plugin-lifecycle-lease.js";
+import { defaultRuntime, type RuntimeEnv } from "../runtime.js";
+import { displayPath } from "../utils.js";
+import { resolveClawHubInstallConfirmation } from "./clawhub-install-confirmation.js";
+import { resolveInstallPolicyWarningAcknowledgementCliOptions } from "./install-policy-warning-acknowledgement.js";
+import { confirmNonClawHubInstall } from "./non-clawhub-install-acknowledgement.js";
+import { resolvePluginCapabilityConsentCliOptions } from "./plugin-capability-consent.js";
 import {
-  buildPreferredClawHubSpec,
-  createHookPackInstallLogger,
   createPluginInstallLogger,
-  decidePreferredClawHubFallback,
   formatPluginInstallWithHookFallbackError,
-  parseNpmPrefixSpec,
 } from "./plugins-command-helpers.js";
-import { persistHookPackInstall, persistPluginInstall } from "./plugins-install-persist.js";
-import type { ConfigSnapshotForInstallPersist } from "./plugins-install-persist.js";
+import {
+  resolvePluginInstallPreflight,
+  type RunPluginInstallCommandParams,
+} from "./plugins-install-preflight.js";
+import { resolvePluginLifecycleGateway } from "./plugins-lifecycle-client.js";
+import { runWithLocalPluginState } from "./plugins-local-state.js";
 
-function resolveInstallMode(force?: boolean): "install" | "update" {
-  return force ? "update" : "install";
-}
+const DEPRECATED_DANGEROUS_FORCE_UNSAFE_INSTALL_WARNING =
+  "--dangerously-force-unsafe-install is deprecated and no longer affects plugin installs because built-in install-time dangerous-code scanning has been removed. Configure security.installPolicy for operator-owned install decisions.";
 
-function resolveInstallSafetyOverrides(overrides: InstallSafetyOverrides): InstallSafetyOverrides {
-  return {
-    dangerouslyForceUnsafeInstall: overrides.dangerouslyForceUnsafeInstall,
-  };
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value && typeof value === "object" && !Array.isArray(value));
-}
-
-function isEmptyRecord(value: Record<string, unknown>): boolean {
-  return Object.keys(value).length === 0;
-}
-
-function hasValidBundledPluginConfig(params: {
-  bundledSource: BundledPluginSource;
-  existingEntry: unknown;
-}): boolean {
-  if (!params.bundledSource.requiresConfig) {
-    return true;
+/** Validate intent and select the runtime owner before either process acquires its lease. */
+export async function runPluginInstallCommand(params: RunPluginInstallCommandParams) {
+  assertConfigWriteAllowedInCurrentMode();
+  const runtime = params.runtime ?? defaultRuntime;
+  const preflight = await resolvePluginInstallPreflight(params);
+  if (!preflight.ok) {
+    runtime.error(terminalText`${preflight.error}`);
+    return runtime.exit(1);
   }
-  if (!isRecord(params.existingEntry)) {
-    return false;
+  const { raw, opts, sourcePlan } = preflight;
+  if (opts.dangerouslyForceUnsafeInstall) {
+    runtime.log(theme.warn(DEPRECATED_DANGEROUS_FORCE_UNSAFE_INSTALL_WARNING));
   }
-  const config = params.existingEntry.config;
-  if (!isRecord(config)) {
-    return false;
-  }
-  if (!params.bundledSource.configSchema) {
-    return !isEmptyRecord(config);
-  }
-  return validateJsonSchemaValue({
-    schema: params.bundledSource.configSchema,
-    cacheKey: `bundled-install:${params.bundledSource.pluginId}`,
-    value: config,
-    applyDefaults: true,
-  }).ok;
-}
-
-function prepareConfigForDisabledBundledInstall(
-  config: OpenClawConfig,
-  pluginId: string,
-): OpenClawConfig {
-  const entries = config.plugins?.entries ?? {};
-  const { [pluginId]: _removedEntry, ...nextEntries } = entries;
-  return {
-    ...config,
-    plugins: {
-      ...config.plugins,
-      entries: nextEntries,
-    },
-  };
-}
-
-async function installBundledPluginSource(params: {
-  snapshot: ConfigSnapshotForInstallPersist;
-  rawSpec: string;
-  bundledSource: BundledPluginSource;
-  warning: string;
-}) {
-  const existingEntry = params.snapshot.config.plugins?.entries?.[params.bundledSource.pluginId];
-  const shouldEnable = hasValidBundledPluginConfig({
-    bundledSource: params.bundledSource,
-    existingEntry,
-  });
-  const configBase = shouldEnable
-    ? params.snapshot.config
-    : prepareConfigForDisabledBundledInstall(params.snapshot.config, params.bundledSource.pluginId);
-  const configWarning = shouldEnable
-    ? ""
-    : `Installed bundled plugin "${params.bundledSource.pluginId}" without enabling it because it requires configuration first. Configure it, then run \`openclaw plugins enable ${params.bundledSource.pluginId}\`.`;
-  await persistPluginInstall({
-    snapshot: {
-      config: configBase,
-      baseHash: params.snapshot.baseHash,
-    },
-    pluginId: params.bundledSource.pluginId,
-    install: {
-      source: "path",
-      spec: params.rawSpec,
-      sourcePath: params.bundledSource.localPath,
-      installPath: params.bundledSource.localPath,
-    },
-    enable: shouldEnable,
-    warningMessage: [params.warning, configWarning].filter(Boolean).join("\n"),
-  });
-}
-
-async function tryInstallHookPackFromLocalPath(params: {
-  snapshot: ConfigSnapshotForInstallPersist;
-  resolvedPath: string;
-  installMode: "install" | "update";
-  safetyOverrides?: InstallSafetyOverrides;
-  link?: boolean;
-}): Promise<{ ok: true } | { ok: false; error: string }> {
-  if (params.link) {
-    const stat = fs.statSync(params.resolvedPath);
-    if (!stat.isDirectory()) {
-      return {
-        ok: false,
-        error: "Linked hook pack paths must be directories.",
-      };
-    }
-
-    const probe = await installHooksFromPath({
-      ...resolveInstallSafetyOverrides(params.safetyOverrides ?? {}),
-      path: params.resolvedPath,
-      dryRun: true,
-    });
-    if (!probe.ok) {
-      return probe;
-    }
-
-    const existing = params.snapshot.config.hooks?.internal?.load?.extraDirs ?? [];
-    const merged = Array.from(new Set([...existing, params.resolvedPath]));
-    await persistHookPackInstall({
-      snapshot: {
-        config: {
-          ...params.snapshot.config,
-          hooks: {
-            ...params.snapshot.config.hooks,
-            internal: {
-              ...params.snapshot.config.hooks?.internal,
-              enabled: true,
-              load: {
-                ...params.snapshot.config.hooks?.internal?.load,
-                extraDirs: merged,
-              },
-            },
-          },
-        },
-        baseHash: params.snapshot.baseHash,
-      },
-      hookPackId: probe.hookPackId,
-      hooks: probe.hooks,
-      install: {
-        source: "path",
-        sourcePath: params.resolvedPath,
-        installPath: params.resolvedPath,
-        version: probe.version,
-      },
-      successMessage: `Linked hook pack path: ${shortenHomePath(params.resolvedPath)}`,
-    });
-    return { ok: true };
-  }
-
-  const result = await installHooksFromPath({
-    ...resolveInstallSafetyOverrides(params.safetyOverrides ?? {}),
-    path: params.resolvedPath,
-    mode: params.installMode,
-    logger: createHookPackInstallLogger(),
-  });
-  if (!result.ok) {
-    return result;
-  }
-
-  const source: "archive" | "path" = resolveArchiveKind(params.resolvedPath) ? "archive" : "path";
-  await persistHookPackInstall({
-    snapshot: params.snapshot,
-    hookPackId: result.hookPackId,
-    hooks: result.hooks,
-    install: {
-      source,
-      sourcePath: params.resolvedPath,
-      installPath: result.targetDir,
-      version: result.version,
-    },
-  });
-  return { ok: true };
-}
-
-async function tryInstallHookPackFromNpmSpec(params: {
-  snapshot: ConfigSnapshotForInstallPersist;
-  installMode: "install" | "update";
-  spec: string;
-  pin?: boolean;
-}): Promise<{ ok: true } | { ok: false; error: string }> {
-  const result = await installHooksFromNpmSpec({
-    spec: params.spec,
-    mode: params.installMode,
-    logger: createHookPackInstallLogger(),
-  });
-  if (!result.ok) {
-    return result;
-  }
-
-  const installRecord = resolvePinnedNpmInstallRecordForCli(
-    params.spec,
-    Boolean(params.pin),
-    result.targetDir,
-    result.version,
-    result.npmResolution,
-    defaultRuntime.log,
-    theme.warn,
-  );
-  await persistHookPackInstall({
-    snapshot: params.snapshot,
-    hookPackId: result.hookPackId,
-    hooks: result.hooks,
-    install: installRecord,
-  });
-  return { ok: true };
-}
-
-async function tryInstallPluginOrHookPackFromNpmSpec(params: {
-  snapshot: ConfigSnapshotForInstallPersist;
-  installMode: "install" | "update";
-  spec: string;
-  pin?: boolean;
-  safetyOverrides: InstallSafetyOverrides;
-  allowBundledFallback: boolean;
-  extensionsDir: string;
-}): Promise<{ ok: true } | { ok: false }> {
-  const result = await installPluginFromNpmSpec({
-    ...params.safetyOverrides,
-    mode: params.installMode,
-    spec: params.spec,
-    extensionsDir: params.extensionsDir,
-    logger: createPluginInstallLogger(),
-  });
-  if (!result.ok) {
-    if (isTerminalPluginInstallSecurityFailure(result.code)) {
-      defaultRuntime.error(result.error);
-      return { ok: false };
-    }
-    if (params.allowBundledFallback) {
-      const bundledFallbackPlan = resolveBundledInstallPlanForNpmFailure({
-        rawSpec: params.spec,
-        code: result.code,
-        findBundledSource: (lookup) => findBundledPluginSource({ lookup }),
-      });
-      if (bundledFallbackPlan) {
-        await installBundledPluginSource({
-          snapshot: params.snapshot,
-          rawSpec: params.spec,
-          bundledSource: bundledFallbackPlan.bundledSource,
-          warning: bundledFallbackPlan.warning,
-        });
-        return { ok: true };
-      }
-    }
-    const hookFallback = await tryInstallHookPackFromNpmSpec({
-      snapshot: params.snapshot,
-      installMode: params.installMode,
-      spec: params.spec,
-      pin: params.pin,
-    });
-    if (hookFallback.ok) {
-      return { ok: true };
-    }
-    defaultRuntime.error(
-      formatPluginInstallWithHookFallbackError(result.error, hookFallback.error),
-    );
-    return { ok: false };
-  }
-
-  const installRecord = resolvePinnedNpmInstallRecordForCli(
-    params.spec,
-    Boolean(params.pin),
-    result.targetDir,
-    result.version,
-    result.npmResolution,
-    defaultRuntime.log,
-    theme.warn,
-  );
-  await persistPluginInstall({
-    snapshot: params.snapshot,
-    pluginId: result.pluginId,
-    install: installRecord,
-  });
-  return { ok: true };
-}
-
-function isTerminalPluginInstallSecurityFailure(code?: string): boolean {
-  return (
-    code === PLUGIN_INSTALL_ERROR_CODE.SECURITY_SCAN_BLOCKED ||
-    code === PLUGIN_INSTALL_ERROR_CODE.SECURITY_SCAN_FAILED
-  );
-}
-
-function isAllowedBundledRecoveryIssue(
-  issue: { path?: string; message?: string },
-  request: PluginInstallRequestContext,
-): boolean {
-  const pluginId = request.bundledPluginId?.trim();
-  if (!pluginId) {
-    return false;
-  }
-  return (
-    (issue.path === `channels.${pluginId}` &&
-      issue.message === `unknown channel id: ${pluginId}`) ||
-    (issue.path === "plugins.load.paths" &&
-      typeof issue.message === "string" &&
-      issue.message.includes("plugin path not found"))
-  );
-}
-
-function buildInvalidPluginInstallConfigError(message: string): Error {
-  const error = new Error(message);
-  (error as { code?: string }).code = "INVALID_CONFIG";
-  return error;
-}
-
-async function loadConfigFromSnapshotForInstall(
-  request: PluginInstallRequestContext,
-  snapshot: Awaited<ReturnType<typeof readConfigFileSnapshot>>,
-): Promise<ConfigSnapshotForInstallPersist> {
-  if (resolvePluginInstallInvalidConfigPolicy(request) !== "allow-bundled-recovery") {
-    throw buildInvalidPluginInstallConfigError(
-      "Config invalid; run `openclaw doctor --fix` before installing plugins.",
-    );
-  }
-  const parsed = (snapshot.parsed ?? {}) as Record<string, unknown>;
-  if (!snapshot.exists || Object.keys(parsed).length === 0) {
-    throw buildInvalidPluginInstallConfigError(
-      "Config file could not be parsed; run `openclaw doctor` to repair it.",
-    );
-  }
+  const acknowledgment =
+    sourcePlan?.acknowledgement ??
+    (preflight.marketplace
+      ? { sourceClass: "marketplace" as const, spec: `${raw} from ${preflight.marketplace}` }
+      : undefined);
   if (
-    snapshot.legacyIssues.length > 0 ||
-    snapshot.issues.length === 0 ||
-    snapshot.issues.some((issue) => !isAllowedBundledRecoveryIssue(issue, request))
+    acknowledgment &&
+    !(await confirmNonClawHubInstall({
+      acknowledged: opts.force,
+      runtime,
+      ...acknowledgment,
+    }))
   ) {
-    const pluginLabel = request.bundledPluginId ?? "the requested plugin";
-    throw buildInvalidPluginInstallConfigError(
-      `Config invalid outside the bundled recovery path for ${pluginLabel}; run \`openclaw doctor --fix\` before reinstalling it.`,
-    );
+    return runtime.exit(1);
   }
-  let nextConfig = snapshot.config;
-  for (const mutation of await collectChannelDoctorStaleConfigMutations(snapshot.config, {
-    env: process.env,
-  })) {
-    nextConfig = mutation.config;
+  let result: Awaited<ReturnType<typeof installPluginWithHookFallback>>;
+  try {
+    const snapshot = await loadConfigForInstall(preflight.request).catch((error: unknown) => {
+      // The shipped hook-only path may still be writable when plugin config is blocked.
+      if (error instanceof PluginInstallConfigError && error.blockedSnapshot) {
+        return error.blockedSnapshot;
+      }
+      throw error;
+    });
+    // An enclosing lifecycle lease or in-process authority guard cannot cross
+    // the Gateway RPC boundary.
+    const gateway =
+      params.applyRuntime || params.beforePersistentApply || hasPluginLifecycleLease()
+        ? null
+        : await resolvePluginLifecycleGateway();
+    const request = sourcePlan?.request ?? {
+      source: "marketplace" as const,
+      marketplace: preflight.marketplace!,
+      plugin: raw,
+      mode: preflight.installMode,
+    };
+    if (sourcePlan?.warning) {
+      runtime.log(theme.warn(terminalText`${sourcePlan.warning}`));
+    }
+    result = await installPluginWithHookFallback({
+      request: { ...request, ...(opts.enable === false ? { enable: false } : {}) },
+      snapshot,
+      runtime,
+      applyRuntime: params.applyRuntime,
+      beforePersistentApply: params.beforePersistentApply,
+      invalidateRuntimeCache: params.invalidateRuntimeCache ?? true,
+      install: gateway
+        ? async (installParams) => {
+            if (
+              installParams.request.source === "clawhub" &&
+              installParams.request.mode !== "update" &&
+              installParams.confirmInstall &&
+              !(await installParams.confirmInstall())
+            ) {
+              throw new ManagedPluginLifecycleError("Install cancelled.", {
+                installRejected: true,
+              });
+            }
+            installParams.signal?.throwIfAborted();
+            installParams.beforePersistentApply?.();
+            let gatewayResult: PluginsInstallResult;
+            try {
+              try {
+                gatewayResult = await gateway<PluginsInstallResult>(
+                  "plugins.install",
+                  installParams.request,
+                  installParams.onCapabilityConsent,
+                );
+              } catch (error) {
+                const details = readInstallPolicyWarningErrorDetails(
+                  error instanceof Error && "details" in error ? error.details : undefined,
+                );
+                if (
+                  !details ||
+                  !installParams.safetyOverrides?.onInstallPolicyWarning ||
+                  (await installParams.safetyOverrides.onInstallPolicyWarning(details)).status !==
+                    "approved"
+                ) {
+                  throw error;
+                }
+                gatewayResult = await gateway<PluginsInstallResult>(
+                  "plugins.install",
+                  { ...installParams.request, acknowledgeInstallPolicyWarning: true },
+                  installParams.onCapabilityConsent,
+                );
+              }
+            } catch (error) {
+              const details =
+                error instanceof Error && "details" in error ? error.details : undefined;
+              const saved = isRecord(details) ? details.persistence : undefined;
+              if (
+                isRecord(saved) &&
+                saved.operation === "install" &&
+                typeof saved.pluginId === "string"
+              ) {
+                throw new PluginInstallPersistedError(saved.pluginId, error);
+              }
+              // Only an explicit install-owner refusal permits hook fallback. A lost reply
+              // or runtime-apply failure can follow a committed plugin mutation.
+              if (isRecord(details) && details.pluginInstallRejected === true) {
+                const source = details.pluginInstallSource;
+                const installSource: ManagedPluginLifecycleError["installSource"] =
+                  isRecord(source) &&
+                  (source.source === "npm" || source.source === "clawhub") &&
+                  typeof source.spec === "string"
+                    ? {
+                        source: source.source,
+                        spec: source.spec,
+                        ...(typeof source.expectedIntegrity === "string"
+                          ? { expectedIntegrity: source.expectedIntegrity }
+                          : {}),
+                      }
+                    : undefined;
+                throw new ManagedPluginLifecycleError(
+                  error instanceof Error ? error.message : String(error),
+                  {
+                    installRejected: true,
+                    installSource,
+                    ...(typeof details.pluginInstallCode === "string"
+                      ? { code: details.pluginInstallCode }
+                      : {}),
+                    cause: error,
+                  },
+                );
+              }
+              throw error;
+            }
+            return {
+              plugin: gatewayResult.plugin,
+              warnings: gatewayResult.warnings,
+              application: gatewayResult.runtime,
+            };
+          }
+        : (installParams) =>
+            runWithLocalPluginState("install", (assertCurrent) =>
+              installManagedPlugin({
+                ...installParams,
+                beforePersistentApply: () => {
+                  assertCurrent();
+                  installParams.beforePersistentApply?.();
+                },
+              }),
+            ),
+      logger: createPluginInstallLogger(runtime),
+      confirmInstall: resolveClawHubInstallConfirmation(),
+      ...resolvePluginCapabilityConsentCliOptions({
+        acceptCapabilities: opts.acceptCapabilities,
+        action: "install",
+        runtime,
+      }),
+      safetyOverrides: {
+        config: snapshot.config,
+        onInstallPolicyWarning: opts.onInstallPolicyWarning,
+        trustedSourceLinkedOfficialInstall: opts.trustedSourceLinkedOfficialInstall,
+        ...resolveInstallPolicyWarningAcknowledgementCliOptions({
+          acknowledgeInstallPolicyWarning: opts.acknowledgeInstallPolicyWarning,
+          allowPrompt: params.allowInstallPolicyWarningPrompt,
+        }),
+      },
+    });
+  } catch (error) {
+    runtime.error(terminalText`${formatErrorMessage(error)}`);
+    return runtime.exit(1);
   }
-  return {
-    config: nextConfig,
-    baseHash: snapshot.hash,
-  };
+  if (!result.ok) {
+    if (
+      result.code !== CLAWHUB_INSTALL_ERROR_CODE.CLAWHUB_DOWNLOAD_BLOCKED ||
+      !result.warning?.trim()
+    ) {
+      runtime.error(terminalText`${result.error}`);
+    }
+    return runtime.exit(1);
+  }
 }
 
-export async function loadConfigForInstall(
-  request: PluginInstallRequestContext,
-): Promise<ConfigSnapshotForInstallPersist> {
-  const snapshot = await tracePluginLifecyclePhaseAsync(
-    "config read",
-    () => readConfigFileSnapshot(),
-    { command: "install" },
+type HookCompatibleSource = Extract<PluginsInstallParams, { source: "local" | "npm" }>;
+type InstallParams = Parameters<typeof installManagedPlugin>[0] & {
+  snapshot: ConfigSnapshotForInstallExecution;
+  install?: typeof installManagedPlugin;
+  runtime?: RuntimeEnv;
+};
+type InstallResult =
+  | { ok: true }
+  | {
+      ok: false;
+      error: string;
+      code?: string;
+      warning?: string;
+      installSource?: ManagedPluginLifecycleError["installSource"];
+    };
+
+async function attemptHookInstall(
+  source: HookCompatibleSource,
+  params: InstallParams,
+  options?: {
+    inspection?: "package-kind";
+    expectedPackageKind?: "hook-only";
+    beforePersistentApply?: () => void;
+  },
+  assertOwned?: () => void,
+): Promise<InstallHooksResult> {
+  const runtime = params.runtime ?? defaultRuntime;
+  const common = requestDeferredPackageDirInstall(
+    {
+      ...params.safetyOverrides,
+      config: params.snapshot.config,
+      mode: source.mode,
+      logger: {
+        info: (message: string) => runtime.log(terminalText`${message}`),
+        warn: (message: string) => runtime.log(theme.warn(terminalText`${message}`)),
+      },
+      ...options,
+    },
+    assertOwned,
   );
-  if (snapshot.valid) {
+  try {
+    return source.source === "local"
+      ? await installHooksFromPath({
+          ...common,
+          path: source.path,
+          ...(source.link ? { dryRun: true } : {}),
+        })
+      : await installHooksFromNpmSpec({
+          ...common,
+          spec: source.spec,
+          ...(source.expectedIntegrity ? { expectedIntegrity: source.expectedIntegrity } : {}),
+        });
+  } catch (error) {
+    return { ok: false, error: formatErrorMessage(error) };
+  }
+}
+
+async function installHookPack(
+  source: HookCompatibleSource,
+  params: InstallParams,
+  expectedPackageKind?: "hook-only",
+): Promise<InstallResult> {
+  if (params.request.enable === false) {
     return {
-      config: snapshot.sourceConfig,
-      baseHash: snapshot.hash,
+      ok: false,
+      error:
+        "--no-enable is only supported for plugins. Install hook packs separately with openclaw hooks install.",
     };
   }
-  return loadConfigFromSnapshotForInstall(request, snapshot);
+  return await runWithLocalPluginState("install (hook fallback)", (assertCurrent) =>
+    installHookPackLocal(source, params, expectedPackageKind, assertCurrent),
+  );
 }
 
-export async function runPluginInstallCommand(params: {
-  raw: string;
-  opts: InstallSafetyOverrides & {
-    force?: boolean;
-    link?: boolean;
-    pin?: boolean;
-    marketplace?: string;
-  };
-}) {
-  const shorthand = !params.opts.marketplace
-    ? await tracePluginLifecyclePhaseAsync(
-        "marketplace shortcut resolution",
-        () => resolveMarketplaceInstallShortcut(params.raw),
-        { command: "install" },
-      )
-    : null;
-  if (shorthand?.ok === false) {
-    defaultRuntime.error(shorthand.error);
-    return defaultRuntime.exit(1);
-  }
-
-  const raw = shorthand?.ok ? shorthand.plugin : params.raw;
-  const opts = {
-    ...params.opts,
-    marketplace:
-      params.opts.marketplace ?? (shorthand?.ok ? shorthand.marketplaceSource : undefined),
-  };
-  if (opts.marketplace) {
-    if (opts.link) {
-      defaultRuntime.error("`--link` is not supported with `--marketplace`.");
-      return defaultRuntime.exit(1);
-    }
-    if (opts.pin) {
-      defaultRuntime.error("`--pin` is not supported with `--marketplace`.");
-      return defaultRuntime.exit(1);
-    }
-  }
-  if (opts.link && opts.force) {
-    defaultRuntime.error("`--force` is not supported with `--link`.");
-    return defaultRuntime.exit(1);
-  }
-  const requestResolution = resolvePluginInstallRequestContext({
-    rawSpec: raw,
-    marketplace: opts.marketplace,
-  });
-  if (!requestResolution.ok) {
-    defaultRuntime.error(requestResolution.error);
-    return defaultRuntime.exit(1);
-  }
-  const request = requestResolution.request;
-  const snapshot = await loadConfigForInstall(request).catch((error: unknown) => {
-    defaultRuntime.error(formatErrorMessage(error));
-    return null;
-  });
-  if (!snapshot) {
-    return defaultRuntime.exit(1);
-  }
-  const cfg = snapshot.config;
-  const installMode = resolveInstallMode(opts.force);
-  const safetyOverrides = resolveInstallSafetyOverrides(opts);
-  const extensionsDir = resolveDefaultPluginExtensionsDir();
-
-  if (opts.marketplace) {
-    const result = await installPluginFromMarketplace({
-      ...safetyOverrides,
-      marketplace: opts.marketplace,
-      mode: installMode,
-      plugin: raw,
-      extensionsDir,
-      logger: createPluginInstallLogger(),
+async function installHookPackLocal(
+  source: HookCompatibleSource,
+  params: InstallParams,
+  expectedPackageKind: "hook-only" | undefined,
+  assertCurrent: () => void,
+): Promise<InstallResult> {
+  // Online plugin rejection can precede this fallback; acquire and reread only for the hook write.
+  return await withPluginLifecycleLease({ signal: params.signal }, async (lease) => {
+    const request = resolvePluginInstallRequestContext({
+      rawSpec: source.source === "local" ? source.path : source.spec,
+      source: source.source,
     });
-    if (!result.ok) {
-      defaultRuntime.error(result.error);
-      return defaultRuntime.exit(1);
+    if (!request.ok) {
+      return request;
     }
-
-    await persistPluginInstall({
-      snapshot,
-      pluginId: result.pluginId,
-      install: {
-        source: "marketplace",
-        installPath: result.targetDir,
-        version: result.version,
-        marketplaceName: result.marketplaceName,
-        marketplaceSource: result.marketplaceSource,
-        marketplacePlugin: result.marketplacePlugin,
-      },
-    });
-    return;
-  }
-
-  const resolved = request.resolvedPath ?? request.normalizedSpec;
-  if (fs.existsSync(resolved)) {
-    if (opts.link) {
-      const existing = cfg.plugins?.load?.paths ?? [];
-      const merged = Array.from(new Set([...existing, resolved]));
-      const probe = await installPluginFromPath({
-        ...safetyOverrides,
-        mode: installMode,
-        path: resolved,
-        dryRun: true,
-        extensionsDir,
-        logger: createPluginInstallLogger(),
-      });
-      if (!probe.ok) {
-        if (isTerminalPluginInstallSecurityFailure(probe.code)) {
-          defaultRuntime.error(probe.error);
-          return defaultRuntime.exit(1);
-        }
-        const hookFallback = await tryInstallHookPackFromLocalPath({
-          snapshot,
-          installMode,
-          resolvedPath: resolved,
-          safetyOverrides,
-          link: true,
-        });
-        if (hookFallback.ok) {
-          return;
-        }
-        defaultRuntime.error(
-          formatPluginInstallWithHookFallbackError(probe.error, hookFallback.error),
-        );
-        return defaultRuntime.exit(1);
+    const snapshot = await loadConfigForInstall(request.request).catch((error: unknown) => {
+      if (
+        expectedPackageKind === "hook-only" &&
+        error instanceof PluginInstallConfigError &&
+        error.blockedSnapshot
+      ) {
+        // A verified hook artifact uses the fresh hook preflight even when
+        // its official package identity independently blocks plugin writes.
+        return error.blockedSnapshot;
       }
-
-      await persistPluginInstall({
-        snapshot: {
+      throw error;
+    });
+    if (snapshot.hookMutation.mode === "blocked") {
+      return { ok: false, error: snapshot.hookMutation.reason };
+    }
+    const linked = source.source === "local" && source.link;
+    if (linked && !fs.statSync(source.path).isDirectory()) {
+      return { ok: false, error: "Linked hook pack paths must be directories." };
+    }
+    const beforePersistentApply = () => {
+      assertCurrent();
+      params.signal?.throwIfAborted();
+      lease.assertOwned();
+      snapshot.writeOptions.assertConfigPathForWrite?.();
+      params.beforePersistentApply?.();
+    };
+    const result = await attemptHookInstall(
+      source,
+      { ...params, snapshot },
+      { expectedPackageKind, beforePersistentApply },
+      lease.assertOwned,
+    );
+    if (!result.ok) {
+      return result;
+    }
+    const runtime = params.runtime ?? defaultRuntime;
+    const config = snapshot.config;
+    const pinMessages: string[] = [];
+    const persistedSnapshot = linked
+      ? {
+          ...snapshot,
           config: {
-            ...cfg,
-            plugins: {
-              ...cfg.plugins,
-              load: {
-                ...cfg.plugins?.load,
-                paths: merged,
+            ...config,
+            hooks: {
+              ...config.hooks,
+              internal: {
+                ...config.hooks?.internal,
+                load: {
+                  ...config.hooks?.internal?.load,
+                  extraDirs: uniqueStrings([
+                    ...(config.hooks?.internal?.load?.extraDirs ?? []),
+                    source.path,
+                  ]),
+                },
               },
             },
           },
-          baseHash: snapshot.baseHash,
-        },
-        pluginId: probe.pluginId,
-        install: {
-          source: "path",
-          sourcePath: resolved,
-          installPath: resolved,
-          version: probe.version,
-        },
-        successMessage: `Linked plugin path: ${shortenHomePath(resolved)}`,
-      });
-      return;
-    }
-
-    const result = await installPluginFromPath({
-      ...safetyOverrides,
-      mode: installMode,
-      path: resolved,
-      extensionsDir,
-      logger: createPluginInstallLogger(),
-    });
-    if (!result.ok) {
-      if (isTerminalPluginInstallSecurityFailure(result.code)) {
-        defaultRuntime.error(result.error);
-        return defaultRuntime.exit(1);
-      }
-      const hookFallback = await tryInstallHookPackFromLocalPath({
-        snapshot,
-        installMode,
-        resolvedPath: resolved,
-        safetyOverrides,
-      });
-      if (hookFallback.ok) {
-        return;
-      }
-      defaultRuntime.error(
-        formatPluginInstallWithHookFallbackError(result.error, hookFallback.error),
+        }
+      : snapshot;
+    const resolvedSpec = result.npmResolution?.resolvedSpec;
+    if (source.source === "npm" && source.pin) {
+      pinMessages.push(
+        resolvedSpec
+          ? terminalText`Pinned npm install record to ${resolvedSpec}.`
+          : theme.warn("Could not resolve exact npm version for --pin; storing original npm spec."),
       );
-      return defaultRuntime.exit(1);
     }
-
-    const source: "archive" | "path" = resolveArchiveKind(resolved) ? "archive" : "path";
-    await persistPluginInstall({
-      snapshot,
-      pluginId: result.pluginId,
-      install: {
-        source,
-        sourcePath: resolved,
-        installPath: result.targetDir,
-        version: result.version,
-      },
-    });
-    return;
-  }
-
-  if (opts.link) {
-    defaultRuntime.error("`--link` requires a local path.");
-    return defaultRuntime.exit(1);
-  }
-
-  const npmPrefixSpec = parseNpmPrefixSpec(raw);
-  if (npmPrefixSpec !== null) {
-    if (!npmPrefixSpec) {
-      defaultRuntime.error("unsupported npm: spec: missing package");
-      return defaultRuntime.exit(1);
-    }
-    const npmPrefixResult = await tryInstallPluginOrHookPackFromNpmSpec({
-      snapshot,
-      installMode,
-      spec: npmPrefixSpec,
-      pin: opts.pin,
-      safetyOverrides,
-      allowBundledFallback: false,
-      extensionsDir,
-    });
-    if (!npmPrefixResult.ok) {
-      return defaultRuntime.exit(1);
-    }
-    return;
-  }
-
-  if (
-    looksLikeLocalInstallSpec(raw, [
-      ".ts",
-      ".js",
-      ".mjs",
-      ".cjs",
-      ".tgz",
-      ".tar.gz",
-      ".tar",
-      ".zip",
-    ])
-  ) {
-    defaultRuntime.error(`Path not found: ${resolved}`);
-    return defaultRuntime.exit(1);
-  }
-
-  const bundledPreNpmPlan = resolveBundledInstallPlanBeforeNpm({
-    rawSpec: raw,
-    findBundledSource: (lookup) => findBundledPluginSource({ lookup }),
-  });
-  if (bundledPreNpmPlan) {
-    await tracePluginLifecyclePhaseAsync(
-      "install execution",
-      () =>
-        installBundledPluginSource({
-          snapshot,
-          rawSpec: raw,
-          bundledSource: bundledPreNpmPlan.bundledSource,
-          warning: bundledPreNpmPlan.warning,
-        }),
-      {
-        command: "install",
-        source: "bundled",
-        pluginId: bundledPreNpmPlan.bundledSource.pluginId,
-      },
-    );
-    return;
-  }
-
-  const clawhubSpec = parseClawHubPluginSpec(raw);
-  if (clawhubSpec) {
-    const result = await installPluginFromClawHub({
-      ...safetyOverrides,
-      mode: installMode,
-      spec: raw,
-      extensionsDir,
-      logger: createPluginInstallLogger(),
-    });
-    if (!result.ok) {
-      defaultRuntime.error(result.error);
-      return defaultRuntime.exit(1);
-    }
-
-    await persistPluginInstall({
-      snapshot,
-      pluginId: result.pluginId,
-      install: {
-        source: "clawhub",
-        spec: raw,
-        installPath: result.targetDir,
-        version: result.version,
-        integrity: result.clawhub.integrity,
-        resolvedAt: result.clawhub.resolvedAt,
-        clawhubUrl: result.clawhub.clawhubUrl,
-        clawhubPackage: result.clawhub.clawhubPackage,
-        clawhubFamily: result.clawhub.clawhubFamily,
-        clawhubChannel: result.clawhub.clawhubChannel,
-      },
-    });
-    return;
-  }
-
-  const preferredClawHubSpec = buildPreferredClawHubSpec(raw);
-  if (preferredClawHubSpec) {
-    const clawhubResult = await installPluginFromClawHub({
-      ...safetyOverrides,
-      mode: installMode,
-      spec: preferredClawHubSpec,
-      extensionsDir,
-      logger: createPluginInstallLogger(),
-    });
-    if (clawhubResult.ok) {
-      await persistPluginInstall({
-        snapshot,
-        pluginId: clawhubResult.pluginId,
-        install: {
-          source: "clawhub",
-          spec: preferredClawHubSpec,
-          installPath: clawhubResult.targetDir,
-          version: clawhubResult.version,
-          integrity: clawhubResult.clawhub.integrity,
-          resolvedAt: clawhubResult.clawhub.resolvedAt,
-          clawhubUrl: clawhubResult.clawhub.clawhubUrl,
-          clawhubPackage: clawhubResult.clawhub.clawhubPackage,
-          clawhubFamily: clawhubResult.clawhub.clawhubFamily,
-          clawhubChannel: clawhubResult.clawhub.clawhubChannel,
+    const installRecord: Omit<HookInstallUpdate, "hookId" | "hooks"> =
+      source.source === "local"
+        ? {
+            source: resolveArchiveKind(source.path) ? "archive" : "path",
+            sourcePath: source.path,
+            installPath: linked ? source.path : result.targetDir,
+            version: result.version,
+          }
+        : {
+            source: "npm",
+            spec: source.pin && resolvedSpec ? resolvedSpec : source.spec,
+            installPath: result.targetDir,
+            version: result.version,
+            ...buildNpmResolutionFields(result.npmResolution),
+          };
+    await withPluginLifecycleLease({}, async (persistenceLease) => {
+      const assertPersistentApply = () => {
+        persistenceLease.assertOwned();
+        persistedSnapshot.writeOptions.assertConfigPathForWrite?.();
+        beforePersistentApply();
+      };
+      const persistedConfig = persistedSnapshot.config;
+      const entries = { ...persistedConfig.hooks?.internal?.entries };
+      for (const hookName of result.hooks) {
+        entries[hookName] = { ...entries[hookName], enabled: true };
+      }
+      const next: OpenClawConfig = {
+        ...persistedConfig,
+        hooks: {
+          ...persistedConfig.hooks,
+          internal: {
+            ...persistedConfig.hooks?.internal,
+            enabled: true,
+            entries,
+          },
         },
+      };
+      const transaction = await stageHookInstall({
+        update: { hookId: result.hookPackId, hooks: result.hooks, ...installRecord },
+        payloadTransaction: resolvePackageDirInstallTransaction(result),
+        lease: persistenceLease,
+        beforePersistentApply: assertPersistentApply,
       });
-      return;
+      try {
+        await replaceConfigFile({
+          nextConfig: next,
+          baseHash: persistedSnapshot.baseHash,
+          writeOptions: {
+            ...persistedSnapshot.writeOptions,
+            assertConfigPathForWrite: assertPersistentApply,
+          },
+        });
+      } catch (error) {
+        try {
+          await transaction.rollback();
+        } catch (rollbackError) {
+          throw new AggregateError([error, rollbackError], "Hook install config rollback failed", {
+            cause: rollbackError,
+          });
+        }
+        throw error;
+      }
+      await transaction.commit();
+      runtime.log(
+        linked
+          ? `Linked hook pack path: ${displayPath(source.path)}`
+          : terminalText`Installed hook pack: ${result.hookPackId}`,
+      );
+      runtime.log(
+        "Hook install/link config can activate immediately in hybrid mode; code-only updates and reload mode off need a Gateway restart.",
+      );
+      return next;
+    });
+    // Output failures must not strand a payload whose config has not committed.
+    for (const message of pinMessages) {
+      runtime.log(message);
     }
-    if (decidePreferredClawHubFallback(clawhubResult) !== "fallback_to_npm") {
-      defaultRuntime.error(clawhubResult.error);
-      return defaultRuntime.exit(1);
-    }
-  }
-
-  const npmResult = await tryInstallPluginOrHookPackFromNpmSpec({
-    snapshot,
-    installMode,
-    spec: raw,
-    pin: opts.pin,
-    safetyOverrides,
-    allowBundledFallback: true,
-    extensionsDir,
+    return { ok: true };
   });
-  if (!npmResult.ok) {
-    return defaultRuntime.exit(1);
+}
+
+async function installInspectedHookPack(
+  source: HookCompatibleSource,
+  params: InstallParams,
+): Promise<InstallResult | undefined> {
+  const probe = await attemptHookInstall(source, params, { inspection: "package-kind" });
+  if (!probe.ok) {
+    // A package without hook manifest entries is a confirmed negative. Any other
+    // failure leaves the artifact unidentified, so its reason must stay visible
+    // beside the original rejection the caller still returns.
+    if (
+      probe.code !== HOOK_INSTALL_ERROR_CODE.MISSING_OPENCLAW_HOOKS &&
+      probe.code !== HOOK_INSTALL_ERROR_CODE.EMPTY_OPENCLAW_HOOKS
+    ) {
+      (params.runtime ?? defaultRuntime).log(
+        theme.warn(
+          terminalText`Hook-pack fallback skipped: package inspection failed: ${probe.error}`,
+        ),
+      );
+    }
+    return undefined;
   }
+  if (probe.packageKind !== "hook-only") {
+    return undefined;
+  }
+  const pinned =
+    source.source !== "local" && probe.npmResolution?.integrity
+      ? { ...source, expectedIntegrity: probe.npmResolution.integrity }
+      : source;
+  return await installHookPack(pinned, params, "hook-only");
+}
+
+/** Every source uses the same plugin executor; hook fallback needs an eligible artifact. */
+async function installPluginWithHookFallback(params: InstallParams): Promise<InstallResult> {
+  const { request, snapshot, install: execute = installManagedPlugin, ...options } = params;
+  const compatible = request.source === "local" || request.source === "npm" ? request : undefined;
+  const blocked = resolveFullyBlockedConfigMutationReason(snapshot);
+  if (blocked) {
+    return { ok: false, error: blocked };
+  }
+  if (compatible) {
+    if (snapshot.pluginMutation.mode === "blocked" || snapshot.hookMutation.mode === "blocked") {
+      const hook = await installInspectedHookPack(compatible, params);
+      if (hook) {
+        return hook;
+      }
+      if (snapshot.pluginMutation.mode === "blocked") {
+        return { ok: false, error: snapshot.pluginMutation.reason };
+      }
+    }
+  }
+  const install = async (installRequest: PluginsInstallParams): Promise<InstallResult> => {
+    const runtime = params.runtime ?? defaultRuntime;
+    const logWarning = options.logger?.warn ?? createPluginInstallLogger(runtime).warn;
+    const warnings = new Set<string>();
+    // Local installs stream warnings that also appear in the final result;
+    // Gateway installs only return them. Both routes share one terminal sink.
+    const warn = (message: string) => {
+      if (!warnings.has(message)) {
+        warnings.add(message);
+        logWarning(message);
+      }
+    };
+    try {
+      const result = await execute({
+        ...options,
+        logger: { ...options.logger, warn },
+        request: installRequest,
+      });
+      for (const warning of result.warnings ?? []) {
+        warn(warning);
+      }
+      runtime.log(
+        installRequest.source === "local" && installRequest.link
+          ? `Linked plugin path: ${displayPath(installRequest.path)}`
+          : terminalText`Installed plugin: ${result.plugin.id}`,
+      );
+      runtime.log(
+        result.application
+          ? terminalText`Applied in Gateway generation ${result.application.generation}.`
+          : "Saved for the next Gateway start.",
+      );
+      return { ok: true };
+    } catch (error) {
+      if (!(error instanceof ManagedPluginLifecycleError) || !error.installRejected) {
+        throw error;
+      }
+      return {
+        ok: false,
+        error: error.message,
+        code: error.code,
+        warning: error.warning,
+        installSource: error.installSource,
+      };
+    }
+  };
+  const result = await install(request);
+  if (result.ok) {
+    return result;
+  }
+  const selectedSource = result.installSource;
+  // Only the install owner knows which declared artifact failed. A ClawHub
+  // rejection must never probe an npm namesake or the catalog's display id.
+  const hookSource: HookCompatibleSource | undefined =
+    request.source === "official" &&
+    (result.code === PLUGIN_INSTALL_ERROR_CODE.MISSING_OPENCLAW_EXTENSIONS ||
+      result.code === PLUGIN_INSTALL_ERROR_CODE.CONFIG_MUTATION_BLOCKED) &&
+    selectedSource?.source === "npm"
+      ? {
+          source: "npm",
+          spec: selectedSource.spec,
+          expectedIntegrity: selectedSource.expectedIntegrity,
+          mode: request.mode,
+          pin: request.pin,
+        }
+      : compatible;
+  if (result.code === PLUGIN_INSTALL_ERROR_CODE.CONFIG_MUTATION_BLOCKED) {
+    return (hookSource && (await installInspectedHookPack(hookSource, params))) ?? result;
+  }
+  if (
+    !hookSource ||
+    [
+      PLUGIN_INSTALL_ERROR_CODE.SECURITY_SCAN_BLOCKED,
+      PLUGIN_INSTALL_ERROR_CODE.SECURITY_SCAN_FAILED,
+      PLUGIN_INSTALL_ERROR_CODE.RELEASE_COHORT_UNAVAILABLE,
+      PLUGIN_INSTALL_ERROR_CODE.UNSUPPORTED_PLAIN_FILE_PLUGIN,
+    ].some((code) => code === result.code)
+  ) {
+    return result;
+  }
+  const hook = await installHookPack(hookSource, params);
+  return hook.ok
+    ? hook
+    : { ...result, error: formatPluginInstallWithHookFallbackError(result.error, hook) };
 }

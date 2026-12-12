@@ -3,179 +3,105 @@ import type { ChannelPluginCatalogEntry } from "../../channels/plugins/catalog.j
 import { applyPluginAutoEnable } from "../../config/plugin-auto-enable.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import { createSubsystemLogger } from "../../logging/subsystem.js";
-import { resolveDiscoverableScopedChannelPluginIds } from "../../plugins/channel-plugin-ids.js";
-import { loadOpenClawPlugins } from "../../plugins/loader.js";
-import { createPluginLoaderLogger } from "../../plugins/logger.js";
-import type { PluginRegistry } from "../../plugins/registry.js";
-import { getActivePluginChannelRegistry } from "../../plugins/runtime.js";
-import type { RuntimeEnv } from "../../runtime.js";
-import type { WizardPrompter } from "../../wizard/prompts.js";
 import {
-  ensureOnboardingPluginInstalled,
-  type OnboardingPluginInstallEntry,
-  type OnboardingPluginInstallStatus,
-} from "../onboarding-plugin-install.js";
+  resolveConfiguredChannelPluginIdsAsync,
+  resolveDiscoverableScopedChannelPluginIds,
+} from "../../plugins/channel-plugin-ids.js";
+import { loadPluginRegistryHandle } from "../../plugins/loader.js";
+import type { PluginRegistry } from "../../plugins/registry.js";
+import type { RuntimeEnv } from "../../runtime.js";
+import { ensureOnboardingPluginInstalled } from "../onboarding-plugin-install.js";
 import { getTrustedChannelPluginCatalogEntry } from "./trusted-catalog.js";
 
-type InstallResult = {
-  cfg: OpenClawConfig;
-  installed: boolean;
-  pluginId?: string;
-  status: OnboardingPluginInstallStatus;
-};
+type OnboardingInstallResult = Awaited<ReturnType<typeof ensureOnboardingPluginInstalled>>;
 
-function toOnboardingPluginInstallEntry(
-  entry: ChannelPluginCatalogEntry,
-): OnboardingPluginInstallEntry {
-  return {
-    pluginId: entry.pluginId ?? entry.id,
-    label: entry.meta.label,
-    install: entry.install,
-  };
-}
-
-export async function ensureChannelSetupPluginInstalled(params: {
-  cfg: OpenClawConfig;
-  entry: ChannelPluginCatalogEntry;
-  prompter: WizardPrompter;
-  runtime: RuntimeEnv;
-  workspaceDir?: string;
-  promptInstall?: boolean;
-  autoConfirmSingleSource?: boolean;
-}): Promise<InstallResult> {
-  const result = await ensureOnboardingPluginInstalled({
+/** Install or reuse the plugin package required by a trusted channel catalog entry. */
+export async function ensureChannelSetupPluginInstalled(
+  params: Omit<
+    Parameters<typeof ensureOnboardingPluginInstalled>[0],
+    "entry" | "onCapabilityConsent" | "beforePersistentEffect"
+  > & {
+    entry: ChannelPluginCatalogEntry;
+    beforePersistentEffect?: () => Promise<void>;
+  },
+): Promise<
+  Pick<OnboardingInstallResult, "cfg" | "installed" | "status" | "error"> &
+    Partial<Pick<OnboardingInstallResult, "pluginId">>
+> {
+  return await ensureOnboardingPluginInstalled({
     cfg: params.cfg,
-    entry: toOnboardingPluginInstallEntry(params.entry),
+    entry: {
+      pluginId: params.entry.pluginId ?? params.entry.id,
+      label: params.entry.meta.label,
+      install: params.entry.install,
+      ...(params.entry.trustedSourceLinkedOfficialInstall
+        ? { trustedSourceLinkedOfficialInstall: true }
+        : {}),
+    },
     prompter: params.prompter,
     runtime: params.runtime,
     workspaceDir: params.workspaceDir,
     ...(params.promptInstall !== undefined ? { promptInstall: params.promptInstall } : {}),
+    promptLocalFallback: params.promptLocalFallback,
+    ...(params.failureOutput ? { failureOutput: params.failureOutput } : {}),
     ...(params.autoConfirmSingleSource !== undefined
       ? { autoConfirmSingleSource: params.autoConfirmSingleSource }
       : {}),
+    ...(params.beforePersistentEffect
+      ? { beforePersistentEffect: params.beforePersistentEffect }
+      : {}),
   });
-  return {
-    cfg: result.cfg,
-    installed: result.installed,
-    pluginId: result.pluginId,
-    status: result.status,
-  };
 }
 
-export function reloadChannelSetupPluginRegistry(params: {
+/** Load an inactive setup-plugin registry snapshot for resolving a channel without side effects. */
+export async function loadChannelSetupPluginRegistrySnapshotForChannel(params: {
   cfg: OpenClawConfig;
   runtime: RuntimeEnv;
+  channel: string;
+  pluginId?: string;
   workspaceDir?: string;
-}): void {
-  loadChannelSetupPluginRegistry(params);
-}
-
-function loadChannelSetupPluginRegistry(params: {
-  cfg: OpenClawConfig;
-  runtime: RuntimeEnv;
-  workspaceDir?: string;
-  onlyPluginIds?: string[];
-  activate?: boolean;
-  installRuntimeDeps?: boolean;
   forceSetupOnlyChannelPlugins?: boolean;
-}): PluginRegistry {
+}): Promise<PluginRegistry> {
+  let scopedPluginId = params.pluginId?.trim();
+  if (!scopedPluginId) {
+    scopedPluginId = getTrustedChannelPluginCatalogEntry(params.channel, {
+      cfg: params.cfg,
+      workspaceDir: params.workspaceDir,
+    })?.pluginId;
+    if (scopedPluginId == null) {
+      const matches = resolveDiscoverableScopedChannelPluginIds({
+        config: params.cfg,
+        channelIds: [params.channel],
+        workspaceDir: params.workspaceDir,
+        env: process.env,
+      });
+      scopedPluginId = matches.length === 1 ? matches[0] : undefined;
+    }
+  }
   const autoEnabled = applyPluginAutoEnable({ config: params.cfg, env: process.env });
   const resolvedConfig = autoEnabled.config;
   const workspaceDir =
     params.workspaceDir ??
     resolveAgentWorkspaceDir(resolvedConfig, resolveDefaultAgentId(resolvedConfig));
+  const onlyPluginIds = scopedPluginId
+    ? [scopedPluginId]
+    : await resolveConfiguredChannelPluginIdsAsync({
+        config: resolvedConfig,
+        activationSourceConfig: params.cfg,
+        workspaceDir,
+        env: process.env,
+      });
   const log = createSubsystemLogger("plugins");
-  return loadOpenClawPlugins({
+  return loadPluginRegistryHandle({
     config: resolvedConfig,
     activationSourceConfig: params.cfg,
     autoEnabledReasons: autoEnabled.autoEnabledReasons,
     workspaceDir,
     cache: false,
-    logger: createPluginLoaderLogger(log),
-    onlyPluginIds: params.onlyPluginIds,
-    includeSetupOnlyChannelPlugins: true,
-    forceSetupOnlyChannelPlugins:
-      params.forceSetupOnlyChannelPlugins ?? params.installRuntimeDeps === false,
-    activate: params.activate,
-    installBundledRuntimeDeps: params.installRuntimeDeps !== false,
-  });
-}
-
-function resolveScopedChannelPluginId(params: {
-  cfg: OpenClawConfig;
-  channel: string;
-  pluginId?: string;
-  workspaceDir?: string;
-}): string | undefined {
-  const explicitPluginId = params.pluginId?.trim();
-  if (explicitPluginId) {
-    return explicitPluginId;
-  }
-  return (
-    getTrustedChannelPluginCatalogEntry(params.channel, {
-      cfg: params.cfg,
-      workspaceDir: params.workspaceDir,
-    })?.pluginId ?? resolveUniqueManifestScopedChannelPluginId(params)
-  );
-}
-
-function resolveUniqueManifestScopedChannelPluginId(params: {
-  cfg: OpenClawConfig;
-  channel: string;
-  workspaceDir?: string;
-}): string | undefined {
-  const matches = resolveDiscoverableScopedChannelPluginIds({
-    config: params.cfg,
-    channelIds: [params.channel],
-    workspaceDir: params.workspaceDir,
-    env: process.env,
-  });
-  return matches.length === 1 ? matches[0] : undefined;
-}
-
-export function reloadChannelSetupPluginRegistryForChannel(params: {
-  cfg: OpenClawConfig;
-  runtime: RuntimeEnv;
-  channel: string;
-  pluginId?: string;
-  workspaceDir?: string;
-}): void {
-  const activeRegistry = getActivePluginChannelRegistry();
-  const scopedPluginId = resolveScopedChannelPluginId({
-    cfg: params.cfg,
-    channel: params.channel,
-    pluginId: params.pluginId,
-    workspaceDir: params.workspaceDir,
-  });
-  // On low-memory hosts, the empty-registry fallback should only recover the selected
-  // plugin when we have a trusted channel -> plugin mapping. Otherwise fall back
-  // to an unscoped reload instead of trusting manifest-declared channel ids.
-  const onlyPluginIds =
-    activeRegistry?.plugins.length || !scopedPluginId ? undefined : [scopedPluginId];
-  loadChannelSetupPluginRegistry({
-    ...params,
+    logger: log,
     onlyPluginIds,
-  });
-}
-
-export function loadChannelSetupPluginRegistrySnapshotForChannel(params: {
-  cfg: OpenClawConfig;
-  runtime: RuntimeEnv;
-  channel: string;
-  pluginId?: string;
-  workspaceDir?: string;
-  installRuntimeDeps?: boolean;
-  forceSetupOnlyChannelPlugins?: boolean;
-}): PluginRegistry {
-  const scopedPluginId = resolveScopedChannelPluginId({
-    cfg: params.cfg,
-    channel: params.channel,
-    pluginId: params.pluginId,
-    workspaceDir: params.workspaceDir,
-  });
-  return loadChannelSetupPluginRegistry({
-    ...params,
-    ...(scopedPluginId ? { onlyPluginIds: [scopedPluginId] } : {}),
-    activate: false,
+    includeSetupOnlyChannelPlugins: true,
+    forceSetupOnlyChannelPlugins: params.forceSetupOnlyChannelPlugins,
+    channelPluginLoadIntent: "setup",
   });
 }

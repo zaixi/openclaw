@@ -1,80 +1,82 @@
+// Gateway integration test module mocks.
+// Centralizes Vitest mock wiring for agent, channel, plugin, and runtime seams.
 import path from "node:path";
 import { vi } from "vitest";
-import { createGatewayConfigModuleMock } from "./test-helpers.config-runtime.js";
+import { withReplyDispatcher } from "../auto-reply/dispatch-dispatcher.js";
+import { createReplyDispatcher } from "../auto-reply/reply/reply-dispatcher.js";
+import { captureEnv } from "../test-utils/env.js";
+import { getTestPluginRegistry } from "./test-helpers.plugin-registry.js";
 import {
-  getTestPluginRegistry,
-  resetTestPluginRegistry,
-  setTestPluginRegistry,
-} from "./test-helpers.plugin-registry.js";
-import {
-  agentCommand,
+  agentCommandMock,
   cronIsolatedRun,
-  dispatchInboundMessageMock,
   embeddedRunMock,
   type GetReplyFromConfigFn,
-  getReplyFromConfig,
   getGatewayTestHoistedState,
-  mockGetReplyFromConfigOnce,
-  piSdkMock,
-  runBtwSideQuestion,
-  sendWhatsAppMock,
-  sessionStoreSaveDelayMs,
-  setTestConfigRoot,
-  testIsNixMode,
-  testState,
+  agentDiscoveryMock,
   testTailnetIPv4,
   testTailscaleWhois,
   type RunBtwSideQuestionFn,
 } from "./test-helpers.runtime-state.js";
 
-export { getTestPluginRegistry, resetTestPluginRegistry, setTestPluginRegistry };
-export {
-  agentCommand,
-  cronIsolatedRun,
-  dispatchInboundMessageMock,
-  embeddedRunMock,
-  getReplyFromConfig,
-  mockGetReplyFromConfigOnce,
-  piSdkMock,
-  runBtwSideQuestion,
-  sendWhatsAppMock,
-  sessionStoreSaveDelayMs,
-  setTestConfigRoot,
-  testIsNixMode,
-  testState,
-  testTailnetIPv4,
-  testTailscaleWhois,
-};
-
 const gatewayTestHoisted = getGatewayTestHoistedState();
 
 function createEmbeddedRunMockExports() {
-  return {
-    compactEmbeddedPiSession: (...args: unknown[]) =>
-      embeddedRunMock.compactEmbeddedPiSession(...args),
-    isEmbeddedPiRunActive: (sessionId: string) => embeddedRunMock.activeIds.has(sessionId),
-    abortEmbeddedPiRun: (sessionId: string) => {
+  const runtime = {
+    compactEmbeddedAgentSession: (...args: unknown[]) =>
+      embeddedRunMock.compactEmbeddedAgentSession(...args),
+    abortEmbeddedAgentRun: (sessionId: string) => {
       embeddedRunMock.abortCalls.push(sessionId);
       return embeddedRunMock.activeIds.has(sessionId);
     },
-    waitForEmbeddedPiRunEnd: async (sessionId: string) => {
+    waitForNativeRunEnd: async (sessionId: string, timeoutMs?: number | null) => {
+      if (timeoutMs === null) {
+        embeddedRunMock.endWaitCalls.push(sessionId);
+        return await new Promise<boolean>((resolve) => {
+          embeddedRunMock.endWaiters.set(sessionId, resolve);
+        });
+      }
       embeddedRunMock.waitCalls.push(sessionId);
-      return embeddedRunMock.waitResults.get(sessionId) ?? true;
+      const ended = embeddedRunMock.waitResults.get(sessionId) ?? true;
+      if (ended) {
+        embeddedRunMock.activeIds.delete(sessionId);
+        embeddedRunMock.endWaiters.get(sessionId)?.(true);
+      } else if (embeddedRunMock.resolveEndBeforeTimeoutIds.delete(sessionId)) {
+        embeddedRunMock.endWaiters.get(sessionId)?.(true);
+      }
+      return ended;
     },
+  };
+  return {
+    compactEmbeddedAgentSession: runtime.compactEmbeddedAgentSession,
+    abortEmbeddedAgentRun: runtime.abortEmbeddedAgentRun,
+    captureEmbeddedRunDrainTarget: (
+      sessionId: string,
+      owner: Parameters<
+        typeof import("../agents/embedded-agent-runner/runs.js").captureEmbeddedRunDrainTarget
+      >[1],
+    ) =>
+      embeddedRunMock.activeIds.has(sessionId)
+        ? {
+            sessionId,
+            agentId: owner.agentId,
+            sessionKey: undefined,
+            isActive: () => embeddedRunMock.activeIds.has(sessionId),
+            abort: () => runtime.abortEmbeddedAgentRun(sessionId),
+            waitForEnd: (timeoutMs: number | null) =>
+              runtime.waitForNativeRunEnd(sessionId, timeoutMs),
+            release: () => {},
+          }
+        : undefined,
   };
 }
 
 async function importEmbeddedRunMockModule<TModule extends object>(
   actualPath: string,
-  opts?: { includeActiveCount?: boolean },
 ): Promise<TModule> {
   const actual = await vi.importActual<TModule>(actualPath);
   return {
     ...actual,
     ...createEmbeddedRunMockExports(),
-    ...(opts?.includeActiveCount
-      ? { getActiveEmbeddedRunCount: () => embeddedRunMock.activeIds.size }
-      : {}),
   };
 }
 
@@ -91,33 +93,52 @@ function createDispatchInboundMessageMockExports(
           >)
         : actual.dispatchInboundMessage(...args);
     },
+    dispatchInboundMessageWithProjectedDispatcher: (
+      ...args: Parameters<typeof actual.dispatchInboundMessageWithProjectedDispatcher>
+    ) => {
+      const impl = gatewayTestHoisted.dispatchInboundMessage.getMockImplementation();
+      if (!impl) {
+        return actual.dispatchInboundMessageWithProjectedDispatcher(...args);
+      }
+      const [params] = args;
+      const { dispatcherOptions, ...dispatchParams } = params;
+      const dispatcher = createReplyDispatcher(dispatcherOptions);
+      // The override bypasses dispatchInboundMessage's dispatcher lifecycle ownership.
+      return withReplyDispatcher({
+        dispatcher,
+        run: () =>
+          gatewayTestHoisted.dispatchInboundMessage({
+            ...dispatchParams,
+            dispatcher,
+          }) as ReturnType<typeof actual.dispatchInboundMessageWithProjectedDispatcher>,
+      });
+    },
   };
 }
 
-vi.mock("../agents/pi-model-discovery.js", async () => {
-  const actual = await vi.importActual<typeof import("../agents/pi-model-discovery.js")>(
-    "../agents/pi-model-discovery.js",
+vi.mock("../agents/agent-model-discovery.js", async () => {
+  const actual = await vi.importActual<typeof import("../agents/agent-model-discovery.js")>(
+    "../agents/agent-model-discovery.js",
+  );
+  const modelSessions = await vi.importActual<typeof import("../agents/sessions/index.js")>(
+    "../agents/sessions/index.js",
   );
 
-  const createActualRegistry = (...args: Parameters<typeof actual.discoverModels>) => {
+  type RegistryForkArgs = Parameters<typeof modelSessions.ModelRegistry.prototype.fork>;
+
+  type ActualRegistry = {
+    getAll: () => Array<{ provider?: string; id?: string }>;
+    getAvailable: () => Array<{ provider?: string; id?: string }>;
+    find: (provider: string, modelId: string) => unknown;
+    getProviderMetadataOwners: () => unknown;
+    fork: (...args: RegistryForkArgs) => ActualRegistry;
+  };
+
+  const createActualRegistry = (...args: Parameters<typeof actual.discoverModelsAsync>) => {
     const modelsFile = path.join(args[1], "models.json");
-    const Registry = actual.ModelRegistry as unknown as {
-      create?: (
-        authStorage: unknown,
-        modelsFile: string,
-      ) => {
-        getAll: () => Array<{ provider?: string; id?: string }>;
-        getAvailable: () => Array<{ provider?: string; id?: string }>;
-        find: (provider: string, modelId: string) => unknown;
-      };
-      new (
-        authStorage: unknown,
-        modelsFile: string,
-      ): {
-        getAll: () => Array<{ provider?: string; id?: string }>;
-        getAvailable: () => Array<{ provider?: string; id?: string }>;
-        find: (provider: string, modelId: string) => unknown;
-      };
+    const Registry = modelSessions.ModelRegistry as unknown as {
+      create?: (authStorage: unknown, modelsFile: string) => ActualRegistry;
+      new (authStorage: unknown, modelsFile: string): ActualRegistry;
     };
     if (typeof Registry.create === "function") {
       return Registry.create(args[0], modelsFile);
@@ -126,34 +147,78 @@ vi.mock("../agents/pi-model-discovery.js", async () => {
   };
 
   class MockModelRegistry {
-    private readonly actualRegistry?: ReturnType<typeof createActualRegistry>;
+    private readonly modelsFile: string;
+    private readonly actualRegistry?: ActualRegistry;
+    private readonly publishedModels?: RegistryForkArgs[1];
 
-    constructor(authStorage: unknown, modelsFile: string) {
-      if (!piSdkMock.enabled) {
+    constructor(
+      authStorage: unknown,
+      modelsFile: string,
+      forkedRegistry?: ActualRegistry,
+      publishedModels?: RegistryForkArgs[1],
+    ) {
+      this.modelsFile = modelsFile;
+      this.publishedModels = publishedModels;
+      if (forkedRegistry) {
+        this.actualRegistry = forkedRegistry;
+        return;
+      }
+      if (!agentDiscoveryMock.enabled) {
         this.actualRegistry = createActualRegistry(authStorage as never, path.dirname(modelsFile));
       }
     }
 
+    // Prepared model runtimes fork the lifecycle-owned template registry once per run
+    // (createStores in prepared-model-runtime.full-catalog.ts), so this stand-in has to
+    // offer fork too. The fork stays a mock so discovery keeps routing through the harness.
+    fork(...args: RegistryForkArgs) {
+      const published = args[1];
+      return new MockModelRegistry(
+        args[0],
+        this.modelsFile,
+        this.actualRegistry?.fork(...args),
+        published ? new Map([...(this.publishedModels ?? []), ...published]) : this.publishedModels,
+      );
+    }
+
+    private getMockModels() {
+      const models = agentDiscoveryMock.models as Array<{ provider?: string; id?: string }>;
+      const published = this.publishedModels;
+      // Explicit publications replace providers; other fixtures remain live.
+      return published
+        ? [
+            ...models.filter((model) => !published.has(model.provider ?? "")),
+            ...Array.from(published.values()).flat(),
+          ]
+        : models;
+    }
+
+    // resolveExplicitModelWithRegistry reads the metadata owners unconditionally, so a
+    // forked stand-in must answer even when discovery is routed through the harness.
+    getProviderMetadataOwners() {
+      return this.actualRegistry?.getProviderMetadataOwners();
+    }
+
     getAll() {
-      if (!piSdkMock.enabled) {
+      if (!agentDiscoveryMock.enabled) {
         return this.actualRegistry?.getAll() ?? [];
       }
-      piSdkMock.discoverCalls += 1;
-      return piSdkMock.models as Array<{ provider?: string; id?: string }>;
+      agentDiscoveryMock.discoverCalls += 1;
+      return this.getMockModels();
     }
 
     getAvailable() {
-      if (!piSdkMock.enabled) {
+      if (!agentDiscoveryMock.enabled) {
         return this.actualRegistry?.getAvailable() ?? [];
       }
-      return piSdkMock.models as Array<{ provider?: string; id?: string }>;
+      return this.getMockModels();
     }
 
     find(provider: string, modelId: string) {
-      if (!piSdkMock.enabled) {
+      if (!agentDiscoveryMock.enabled) {
         return this.actualRegistry?.find(provider, modelId);
       }
-      return (piSdkMock.models as Array<{ provider?: string; id?: string }>).find(
+      return this.getMockModels().find(
         (model) => model.provider === provider && model.id === modelId,
       );
     }
@@ -161,6 +226,10 @@ vi.mock("../agents/pi-model-discovery.js", async () => {
 
   return {
     ...actual,
+    discoverModelsAsync: async (
+      authStorage: Parameters<typeof actual.discoverModelsAsync>[0],
+      agentDir: string,
+    ) => new MockModelRegistry(authStorage, path.join(agentDir, "models.json")),
     ModelRegistry: MockModelRegistry,
   };
 });
@@ -180,35 +249,31 @@ vi.mock("../infra/tailscale.js", async () => {
     await vi.importActual<typeof import("../infra/tailscale.js")>("../infra/tailscale.js");
   return {
     ...actual,
-    readTailscaleWhoisIdentity: async () => testTailscaleWhois.value,
-  };
-});
-
-vi.mock("../config/sessions.js", async () => {
-  const actual =
-    await vi.importActual<typeof import("../config/sessions.js")>("../config/sessions.js");
-  return {
-    ...actual,
-    saveSessionStore: vi.fn(async (storePath: string, store: unknown) => {
-      const delay = sessionStoreSaveDelayMs.value;
-      if (delay > 0) {
-        await new Promise((resolve) => setTimeout(resolve, delay));
-      }
-      return actual.saveSessionStore(storePath, store as never);
-    }),
+    readTailscaleWhoisIdentity: async (
+      ip: string,
+      _exec: unknown,
+      opts?: { timeoutMs?: number; cacheTtlMs?: number; errorTtlMs?: number },
+    ) => {
+      testTailscaleWhois.calls.push({ ip, opts });
+      return testTailscaleWhois.value;
+    },
   };
 });
 
 vi.mock("../config/config.js", async () => {
   const actual = await vi.importActual<typeof import("../config/config.js")>("../config/config.js");
-  return createGatewayConfigModuleMock(actual);
+  const { createGatewayConfigOverrides } = await import("./test-helpers.config-runtime.js");
+  return Object.defineProperties(
+    { ...actual },
+    Object.getOwnPropertyDescriptors(createGatewayConfigOverrides(actual)),
+  );
 });
 
 vi.mock("../config/io.js", async () => {
   const actual = await vi.importActual<typeof import("../config/io.js")>("../config/io.js");
-  const configActual =
-    await vi.importActual<typeof import("../config/config.js")>("../config/config.js");
-  const configMock = createGatewayConfigModuleMock(configActual);
+  // The config facade re-exports IO; waiting for it here can deadlock a fresh module graph.
+  const { createGatewayConfigOverrides } = await import("./test-helpers.config-runtime.js");
+  const configMock = createGatewayConfigOverrides(actual);
   const createConfigIO = vi.fn(() => ({
     ...actual.createConfigIO(),
     getRuntimeConfig: configMock.getRuntimeConfig,
@@ -228,51 +293,57 @@ vi.mock("../config/io.js", async () => {
   };
 });
 
-vi.mock("../agents/pi-embedded.js", async () => {
-  return await importEmbeddedRunMockModule<typeof import("../agents/pi-embedded.js")>(
-    "../agents/pi-embedded.js",
+vi.mock("../agents/embedded-agent.js", async () => {
+  return await importEmbeddedRunMockModule<typeof import("../agents/embedded-agent.js")>(
+    "../agents/embedded-agent.js",
   );
 });
 
-vi.mock("/src/agents/pi-embedded.js", async () => {
-  return await importEmbeddedRunMockModule<typeof import("../agents/pi-embedded.js")>(
-    "../agents/pi-embedded.js",
+vi.mock("/src/agents/embedded-agent.js", async () => {
+  return await importEmbeddedRunMockModule<typeof import("../agents/embedded-agent.js")>(
+    "../agents/embedded-agent.js",
   );
 });
 
-vi.mock("../agents/pi-embedded-runner/runs.js", async () => {
-  return await importEmbeddedRunMockModule<typeof import("../agents/pi-embedded-runner/runs.js")>(
-    "../agents/pi-embedded-runner/runs.js",
-    { includeActiveCount: true },
-  );
+vi.mock("../agents/embedded-agent-runner/runs.js", async () => {
+  return await importEmbeddedRunMockModule<
+    typeof import("../agents/embedded-agent-runner/runs.js")
+  >("../agents/embedded-agent-runner/runs.js");
 });
 
-vi.mock("/src/agents/pi-embedded-runner/runs.js", async () => {
-  return await importEmbeddedRunMockModule<typeof import("../agents/pi-embedded-runner/runs.js")>(
-    "../agents/pi-embedded-runner/runs.js",
-    { includeActiveCount: true },
-  );
+vi.mock("/src/agents/embedded-agent-runner/runs.js", async () => {
+  return await importEmbeddedRunMockModule<
+    typeof import("../agents/embedded-agent-runner/runs.js")
+  >("../agents/embedded-agent-runner/runs.js");
 });
 
-vi.mock("../commands/health.js", () => ({
-  getHealthSnapshot: vi.fn().mockResolvedValue({ ok: true, stub: true }),
+// mock-isolation: Gateway fixtures must not collect real channel or session state.
+vi.mock("./health/collector.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./health/collector.js")>()),
+  collectGatewayHealthSnapshot: vi
+    .fn<typeof import("./health/collector.js").collectGatewayHealthSnapshot>()
+    .mockImplementation(async () => ({
+      ok: true,
+      ts: 0,
+      durationMs: 0,
+      channels: {},
+      channelOrder: [],
+      channelLabels: {},
+      heartbeatSeconds: 0,
+      agents: [],
+      sessions: { path: "/test/gateway/sessions", count: 0, recent: [] },
+    })),
 }));
-vi.mock("../commands/status.js", () => ({
+// mock-isolation: Gateway fixtures own their status response and must not collect local state.
+vi.mock("../status/summary.js", () => ({
   getStatusSummary: vi.fn().mockResolvedValue({ ok: true }),
+  prepareStatusSummary: vi.fn().mockResolvedValue({ publish: () => ({ summary: { ok: true } }) }),
 }));
-vi.mock("../channels/web/index.js", async () => {
-  const actual = await vi.importActual<typeof import("../channels/web/index.js")>(
-    "../channels/web/index.js",
-  );
-  return {
-    ...actual,
-    sendMessageWhatsApp: (...args: unknown[]) =>
-      (gatewayTestHoisted.sendWhatsAppMock as (...args: unknown[]) => unknown)(...args),
-  };
-});
 vi.mock("../commands/agent.js", () => ({
-  agentCommand,
-  agentCommandFromIngress: agentCommand,
+  agentCommand: agentCommandMock,
+  agentCommandFromGatewayIngress: agentCommandMock,
+  agentCommandFromIngress: (...args: Parameters<typeof agentCommandMock>) =>
+    agentCommandMock(...args),
 }));
 vi.mock("../agents/btw.js", () => ({
   runBtwSideQuestion: (...args: Parameters<RunBtwSideQuestionFn>) =>
@@ -294,22 +365,15 @@ vi.mock("/src/auto-reply/dispatch.js", async () => {
   );
   return createDispatchInboundMessageMockExports(actual);
 });
-vi.mock("../auto-reply/reply.js", () => ({
-  getReplyFromConfig: (...args: Parameters<GetReplyFromConfigFn>) =>
-    gatewayTestHoisted.getReplyFromConfig(...args),
-}));
-
-vi.mock("/src/auto-reply/reply.js", () => ({
-  getReplyFromConfig: (...args: Parameters<GetReplyFromConfigFn>) =>
-    gatewayTestHoisted.getReplyFromConfig(...args),
-}));
 vi.mock("../auto-reply/reply/get-reply-from-config.runtime.js", () => ({
   getReplyFromConfig: (...args: Parameters<GetReplyFromConfigFn>) =>
     gatewayTestHoisted.getReplyFromConfig(...args),
+  prewarmConfigDrivenReplyRuntime: vi.fn(async () => {}),
 }));
 vi.mock("/src/auto-reply/reply/get-reply-from-config.runtime.js", () => ({
   getReplyFromConfig: (...args: Parameters<GetReplyFromConfigFn>) =>
     gatewayTestHoisted.getReplyFromConfig(...args),
+  prewarmConfigDrivenReplyRuntime: vi.fn(async () => {}),
 }));
 vi.mock("../cli/deps.js", async () => {
   const actual = await vi.importActual<typeof import("../cli/deps.js")>("../cli/deps.js");
@@ -318,7 +382,7 @@ vi.mock("../cli/deps.js", async () => {
     ...actual,
     createDefaultDeps: () => ({
       ...base,
-      sendMessageWhatsApp: (...args: unknown[]) =>
+      whatsapp: (...args: unknown[]) =>
         (gatewayTestHoisted.sendWhatsAppMock as (...args: unknown[]) => unknown)(...args),
     }),
   };
@@ -332,14 +396,10 @@ vi.mock("../plugins/loader.js", async () => {
     loadOpenClawPlugins: () => getTestPluginRegistry(),
   };
 });
-vi.mock("../plugins/runtime/runtime-web-channel-plugin.js", () => ({
-  sendWebChannelMessage: (...args: unknown[]) =>
-    (gatewayTestHoisted.sendWhatsAppMock as (...args: unknown[]) => unknown)(...args),
-}));
-vi.mock("/src/plugins/runtime/runtime-web-channel-plugin.js", () => ({
-  sendWebChannelMessage: (...args: unknown[]) =>
-    (gatewayTestHoisted.sendWhatsAppMock as (...args: unknown[]) => unknown)(...args),
-}));
-
-process.env.OPENCLAW_SKIP_CHANNELS = "1";
-process.env.OPENCLAW_SKIP_CRON = "1";
+// Vitest drops these stubs before each test; gateway cleanup restores the values from before them.
+export const gatewayEnvBeforeHelperStubs = captureEnv([
+  "OPENCLAW_SKIP_CHANNELS",
+  "OPENCLAW_SKIP_CRON",
+]);
+vi.stubEnv("OPENCLAW_SKIP_CHANNELS", "1");
+vi.stubEnv("OPENCLAW_SKIP_CRON", "1");

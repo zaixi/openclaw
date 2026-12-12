@@ -1,249 +1,151 @@
+import fs from "node:fs/promises";
+import path from "node:path";
+import { err, ok } from "@openclaw/normalization-core/result";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { OpenClawConfig } from "../config/config.js";
-import { withEnvAsync } from "../test-utils/env.js";
-import { createDoctorPrompter } from "./doctor-prompter.js";
+import type { ServiceConfigAudit } from "../daemon/service-audit.js";
+import { captureEnv, withEnvAsync } from "../test-utils/env.js";
+import { withTempDir } from "../test-utils/temp-dir.js";
 import {
-  readEmbeddedGatewayTokenForTest,
-  testServiceAuditCodes,
-} from "./doctor-service-audit.test-helpers.js";
-
-const fsMocks = vi.hoisted(() => ({
-  realpath: vi.fn(),
-}));
-
-vi.mock("node:fs/promises", async () => {
-  const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
-  return {
-    ...actual,
-    default: {
-      ...actual,
-      realpath: fsMocks.realpath,
-    },
-    realpath: fsMocks.realpath,
-  };
-});
-
-const mocks = vi.hoisted(() => ({
-  readCommand: vi.fn(),
-  stage: vi.fn(),
-  install: vi.fn(),
-  replaceConfigFile: vi.fn().mockResolvedValue(undefined),
-  auditGatewayServiceConfig: vi.fn(),
-  buildGatewayInstallPlan: vi.fn(),
-  resolveGatewayAuthTokenForService: vi.fn(),
-  resolveGatewayPort: vi.fn(() => 18789),
-  resolveIsNixMode: vi.fn(() => false),
-  findExtraGatewayServices: vi.fn().mockResolvedValue([]),
-  renderGatewayServiceCleanupHints: vi.fn().mockReturnValue([]),
-  isSystemdUnitActive: vi.fn().mockResolvedValue(false),
-  uninstallLegacySystemdUnits: vi.fn().mockResolvedValue([]),
-  note: vi.fn(),
-}));
-
-vi.mock("../config/paths.js", () => ({
-  resolveGatewayPort: mocks.resolveGatewayPort,
-  resolveIsNixMode: mocks.resolveIsNixMode,
-}));
-
-vi.mock("../config/config.js", async () => {
-  const actual = await vi.importActual<typeof import("../config/config.js")>("../config/config.js");
-  return {
-    ...actual,
-    replaceConfigFile: mocks.replaceConfigFile,
-  };
-});
-
-vi.mock("../daemon/inspect.js", () => ({
-  findExtraGatewayServices: mocks.findExtraGatewayServices,
-  renderGatewayServiceCleanupHints: mocks.renderGatewayServiceCleanupHints,
-}));
-
-vi.mock("../daemon/runtime-paths.js", () => ({
-  renderSystemNodeWarning: vi.fn().mockReturnValue(undefined),
-  resolveSystemNodeInfo: vi.fn().mockResolvedValue(null),
-}));
-
-vi.mock("../daemon/service-audit.js", () => ({
-  auditGatewayServiceConfig: mocks.auditGatewayServiceConfig,
-  needsNodeRuntimeMigration: vi.fn(() => false),
-  readEmbeddedGatewayToken: readEmbeddedGatewayTokenForTest,
-  SERVICE_AUDIT_CODES: {
-    gatewayCommandMissing: testServiceAuditCodes.gatewayCommandMissing,
-    gatewayEntrypointMismatch: testServiceAuditCodes.gatewayEntrypointMismatch,
-    gatewayManagedEnvEmbedded: testServiceAuditCodes.gatewayManagedEnvEmbedded,
-    gatewayPortMismatch: testServiceAuditCodes.gatewayPortMismatch,
-    gatewayProxyEnvEmbedded: testServiceAuditCodes.gatewayProxyEnvEmbedded,
-    gatewayTokenMismatch: testServiceAuditCodes.gatewayTokenMismatch,
-  },
-}));
-
-vi.mock("../daemon/service.js", () => ({
-  resolveGatewayService: () => ({
-    readCommand: mocks.readCommand,
-    stage: mocks.stage,
-    install: mocks.install,
-  }),
-}));
-
-vi.mock("../daemon/systemd.js", () => ({
-  isSystemdUnitActive: mocks.isSystemdUnitActive,
-  uninstallLegacySystemdUnits: mocks.uninstallLegacySystemdUnits,
-}));
-
-vi.mock("../terminal/note.js", () => ({
-  note: mocks.note,
-}));
-
-vi.mock("./daemon-install-helpers.js", () => ({
-  buildGatewayInstallPlan: mocks.buildGatewayInstallPlan,
-}));
-
-vi.mock("./doctor-gateway-auth-token.js", () => ({
-  resolveGatewayAuthTokenForService: mocks.resolveGatewayAuthTokenForService,
-}));
-
+  makeDoctorIo,
+  makeDoctorPrompts,
+  pinSnapshotMock,
+  registerDoctorRuntimePinTests,
+} from "./doctor-gateway-runtime.test-utils.js";
+import { registerDoctorServiceDefaultsTests } from "./doctor-gateway-service-defaults.test-support.js";
 import {
   maybeRepairGatewayServiceConfig,
-  maybeScanExtraGatewayServices,
+  maybeResolveDuelingSystemdGatewayScopes,
 } from "./doctor-gateway-services.js";
-import { EXTERNAL_SERVICE_REPAIR_NOTE } from "./doctor-service-repair-policy.js";
+import {
+  fsMocks,
+  mocks,
+  mockProcessPlatform,
+  expectNoteContaining,
+  expectNoNoteContaining,
+} from "./doctor-gateway-services.native.test-support.js";
+import { registerDoctorGatewayTokenRepairTests } from "./doctor-gateway-services.tokens.test-support.js";
+import { createDoctorPrompter } from "./doctor-prompter.js";
+import { formatServiceRepairDeferredNote } from "./doctor-service-repair-policy.js";
+
+await vi.hoisted(() => import("./doctor-gateway-services.native.test-support.js"));
 
 const originalStdinIsTTY = process.stdin.isTTY;
 const originalPlatform = process.platform;
-const originalUpdateInProgress = process.env.OPENCLAW_UPDATE_IN_PROGRESS;
+const savedEnv = captureEnv([
+  "OPENCLAW_GATEWAY_TOKEN",
+  "OPENCLAW_UPDATE_IN_PROGRESS",
+  "OPENCLAW_UPDATE_PARENT_SUPPORTS_DOCTOR_CONFIG_WRITE",
+  "OPENCLAW_UPDATE_PARENT_SUPPORTS_GATEWAY_RESTART",
+  "OPENCLAW_UPDATE_PARENT_ALLOWS_GATEWAY_SERVICE_REPAIR",
+  "OPENCLAW_UPDATE_PARENT_ALLOWS_GATEWAY_ACTIVATION",
+]);
 
-function makeDoctorIo() {
-  return { log: vi.fn(), error: vi.fn(), exit: vi.fn() };
-}
-
-function makeDoctorPrompts() {
-  return {
-    confirm: vi.fn().mockResolvedValue(true),
-    confirmAutoFix: vi.fn().mockResolvedValue(true),
-    confirmAggressiveAutoFix: vi.fn().mockResolvedValue(true),
-    confirmRuntimeRepair: vi.fn().mockResolvedValue(true),
-    select: vi.fn().mockResolvedValue("node"),
-    shouldRepair: false,
-    shouldForce: false,
-    repairMode: {
-      shouldRepair: false,
-      shouldForce: false,
-      nonInteractive: false,
-      canPrompt: true,
-      updateInProgress: false,
-    },
-  };
-}
-
-function mockProcessPlatform(platform: NodeJS.Platform) {
-  Object.defineProperty(process, "platform", {
-    value: platform,
-    configurable: true,
+async function runRepair(
+  cfg: OpenClawConfig = { gateway: {} },
+  options: { allowExecSecretRefs?: boolean } = {},
+  prompter = makeDoctorPrompts(),
+) {
+  await maybeRepairGatewayServiceConfig(cfg, "local", makeDoctorIo(), prompter, {
+    ...options,
+    writeConfig: mocks.writeConfig,
   });
 }
 
-async function runRepair(cfg: OpenClawConfig) {
-  await maybeRepairGatewayServiceConfig(cfg, "local", makeDoctorIo(), makeDoctorPrompts());
+const gatewayProgramArguments = createGatewayCommand().programArguments;
+
+function createRecommendedServiceAudit(
+  code: string,
+  message: string,
+  fields: Partial<ServiceConfigAudit["issues"][number]> = {},
+): ServiceConfigAudit {
+  return { ok: false, issues: [{ code, message, level: "recommended", ...fields }] };
 }
 
-async function runNonInteractiveRepair(params: {
-  cfg?: OpenClawConfig;
-  updateInProgress?: boolean;
-}) {
-  Object.defineProperty(process.stdin, "isTTY", {
-    value: false,
-    configurable: true,
-  });
-  if (params.updateInProgress) {
-    process.env.OPENCLAW_UPDATE_IN_PROGRESS = "1";
-  } else {
-    delete process.env.OPENCLAW_UPDATE_IN_PROGRESS;
-  }
-  await maybeRepairGatewayServiceConfig(
-    params.cfg ?? { gateway: {} },
-    "local",
-    makeDoctorIo(),
-    createDoctorPrompter({
-      runtime: makeDoctorIo(),
-      options: {
-        repair: true,
-        nonInteractive: true,
-      },
-    }),
-  );
-}
-
-const gatewayProgramArguments = [
-  "/usr/bin/node",
-  "/usr/local/bin/openclaw",
-  "gateway",
-  "--port",
-  "18789",
-];
-
-function createGatewayCommand(entrypoint: string) {
+function createGatewayInstallPlanFixture(): Awaited<
+  ReturnType<typeof import("./daemon-install-helpers.js").buildGatewayInstallPlan>
+> {
   return {
-    programArguments: ["/usr/bin/node", entrypoint, "gateway", "--port", "18789"],
+    runtime: "node",
+    programArguments: gatewayProgramArguments,
+    workingDirectory: "/tmp",
     environment: {},
   };
 }
 
-function setupGatewayEntrypointRepairScenario(params: {
-  currentEntrypoint: string;
-  installEntrypoint: string;
-  installWorkingDirectory?: string;
-  realpath?: (value: string) => Promise<string>;
-  realpathError?: Error;
-}) {
-  mocks.readCommand.mockResolvedValue(createGatewayCommand(params.currentEntrypoint));
-  mocks.auditGatewayServiceConfig.mockResolvedValue({
-    ok: true,
-    issues: [],
-  });
-  mocks.buildGatewayInstallPlan.mockResolvedValue({
-    ...createGatewayCommand(params.installEntrypoint),
-    ...(params.installWorkingDirectory ? { workingDirectory: params.installWorkingDirectory } : {}),
-  });
-  if (params.realpath) {
-    fsMocks.realpath.mockImplementation(params.realpath);
-  } else if (params.realpathError) {
-    fsMocks.realpath.mockRejectedValue(params.realpathError);
-  } else {
-    fsMocks.realpath.mockImplementation(async (value: string) => value);
+function createGatewayCommand(entrypoint = "/usr/local/bin/openclaw", runtime = "/usr/bin/node") {
+  return {
+    programArguments: [runtime, entrypoint, "gateway", "--port", "18789"],
+    environment: {},
+  };
+}
+
+function expectNoServiceWrite(...operations: ("writeConfig" | "stage" | "install")[]) {
+  for (const operation of operations) {
+    expect(mocks[operation]).not.toHaveBeenCalled();
   }
+}
+
+function configNote(message: string) {
+  expectNoteContaining(message, "Gateway service config");
+}
+
+async function withSourceCheckout(run: (entrypoint: string) => Promise<void>) {
+  await withTempDir("openclaw-doctor-service-layout-", async (root) => {
+    for (const directory of [".git", "src", "extensions", "dist"]) {
+      await fs.mkdir(path.join(root, directory), { recursive: true });
+    }
+    await fs.writeFile(
+      path.join(root, "package.json"),
+      JSON.stringify({ name: "openclaw", version: "0.0.0-test" }),
+      "utf8",
+    );
+    const entrypoint = path.join(root, "dist", "index.js");
+    await fs.writeFile(entrypoint, "export {};\n", "utf8");
+    await run(entrypoint);
+  });
+}
+
+function setupGatewayEntrypointRepairScenario(current: string, installed: string) {
+  mocks.readCommand.mockResolvedValue(createGatewayCommand(current));
+  mocks.auditGatewayServiceConfig.mockResolvedValue({ ok: true, issues: [] });
+  mocks.buildGatewayInstallPlan.mockResolvedValue({
+    ...createGatewayCommand(installed),
+    workingDirectory: "/tmp",
+  });
+  fsMocks.realpath.mockImplementation(async (value: string) => value);
 }
 
 function setupGatewayTokenRepairScenario() {
   mocks.readCommand.mockResolvedValue({
     programArguments: gatewayProgramArguments,
-    environment: {
-      OPENCLAW_GATEWAY_TOKEN: "stale-token",
-    },
+    environment: { OPENCLAW_GATEWAY_TOKEN: "stale-token" },
   });
-  mocks.auditGatewayServiceConfig.mockResolvedValue({
-    ok: false,
-    issues: [
-      {
-        code: "gateway-token-mismatch",
-        message: "Gateway service OPENCLAW_GATEWAY_TOKEN does not match gateway.auth.token",
-        level: "recommended",
-      },
-    ],
-  });
-  mocks.buildGatewayInstallPlan.mockResolvedValue({
-    programArguments: gatewayProgramArguments,
-    workingDirectory: "/tmp",
-    environment: {},
-  });
+  mocks.auditGatewayServiceConfig.mockResolvedValue(
+    createRecommendedServiceAudit(
+      "gateway-token-mismatch",
+      "Gateway service OPENCLAW_GATEWAY_TOKEN does not match gateway.auth.token",
+    ),
+  );
+  mocks.buildGatewayInstallPlan.mockResolvedValue(createGatewayInstallPlanFixture());
   mocks.install.mockResolvedValue(undefined);
 }
 
 describe("maybeRepairGatewayServiceConfig", () => {
   beforeEach(() => {
+    pinSnapshotMock.mockReset().mockReturnValue({ revision: "empty", stored: false });
     vi.clearAllMocks();
+    mocks.writeConfig.mockReset().mockImplementation(async (nextConfig) => nextConfig);
+    delete process.env.OPENCLAW_GATEWAY_TOKEN;
     fsMocks.realpath.mockImplementation(async (value: string) => value);
     mocks.resolveGatewayPort.mockReturnValue(18789);
-    mocks.isSystemdUnitActive.mockResolvedValue(false);
+    mocks.isDefaultInstallIdentity.mockReturnValue(true);
+    mocks.readRuntime.mockResolvedValue({ status: "unknown" });
+    mocks.needsNodeRuntimeMigration.mockReturnValue(false);
+    mocks.renderSystemNodeWarning.mockReturnValue(undefined);
+    mocks.resolveSystemNodeInfo.mockResolvedValue(null);
+    mocks.resolveNodeRuntimeInfo.mockResolvedValue({ status: "supported" });
+    mocks.isSystemdUnitActive.mockResolvedValue(ok(false));
     mocks.resolveGatewayAuthTokenForService.mockImplementation(async (cfg: OpenClawConfig, env) => {
       const configToken =
         typeof cfg.gateway?.auth?.token === "string" ? cfg.gateway.auth.token.trim() : undefined;
@@ -258,366 +160,541 @@ describe("maybeRepairGatewayServiceConfig", () => {
       configurable: true,
     });
     mockProcessPlatform(originalPlatform);
-    if (originalUpdateInProgress === undefined) {
-      delete process.env.OPENCLAW_UPDATE_IN_PROGRESS;
-    } else {
-      process.env.OPENCLAW_UPDATE_IN_PROGRESS = originalUpdateInProgress;
-    }
+    savedEnv.restore();
   });
 
-  it("treats gateway.auth.token as source of truth for service token repairs", async () => {
-    setupGatewayTokenRepairScenario();
+  it("uses authored launcher diagnostics when loaded inspection succeeds", async () => {
+    mockProcessPlatform("win32");
+    const authored = {
+      ...createGatewayCommand(),
+      environment: { NODE_OPTIONS: "--max-old-space-size=4096" },
+    };
+    const loaded = {
+      programArguments: [
+        authored.programArguments[0],
+        "--max-old-space-size=1024",
+        ...authored.programArguments.slice(1),
+      ],
+    };
+    mocks.readCommand.mockImplementation(async (_env, options) =>
+      options?.requireLoaded ? loaded : authored,
+    );
+    mocks.buildGatewayInstallPlan.mockResolvedValue(createGatewayInstallPlanFixture());
+    mocks.auditGatewayServiceConfig.mockResolvedValue({ ok: true, issues: [] });
+    await runRepair();
+    expectNoteContaining("service NODE_OPTIONS: --max-old-space-size=4096", "Gateway heap");
+    expectNoNoteContaining("--max-old-space-size=1024", "Gateway heap");
+    expectNoServiceWrite("writeConfig", "stage", "install");
+  });
 
+  it("reports Windows task diagnostics without authorizing repair after failed loaded inspection", async () => {
+    mockProcessPlatform("win32");
+    const command = {
+      ...createGatewayCommand(),
+      environment: { NODE_OPTIONS: "--max-old-space-size=4096" },
+    };
+    mocks.readCommand.mockImplementation(async (_env, options) => {
+      if (options?.requireLoaded) {
+        throw new Error("private-native-inspection-detail");
+      }
+      return command;
+    });
+    const diagnostic = "Scheduled Task Actions.Exec contains an unrecognized setting.";
+    mocks.auditGatewayServiceConfig.mockImplementation(async ({ command: inspected }) => ({
+      ok: true,
+      issues: [],
+      ...(inspected
+        ? {
+            definitionDrift: [
+              {
+                kind: "unknown-edit",
+                key: "Actions.Exec",
+                reason: "Duplicate native definition field.",
+                message: diagnostic,
+              },
+            ],
+          }
+        : {}),
+    }));
+    const prompter = makeDoctorPrompts();
+    prompter.shouldForce = true;
+    await runRepair(undefined, {}, prompter);
+    expectNoteContaining(diagnostic, "Gateway service definition");
+    expectNoteContaining("cannot be safely inspected", "Gateway service config");
+    expect(mocks.note.mock.calls.flat().join(" ")).not.toContain(
+      "private-native-inspection-detail",
+    );
+    expect(mocks.buildGatewayInstallPlan).not.toHaveBeenCalled();
+    expectNoServiceWrite("writeConfig", "stage", "install");
+    expectNoteContaining("service NODE_OPTIONS: --max-old-space-size=4096", "Gateway heap");
+  });
+
+  it("reports a host-only timeout without offering service repair", async () => {
+    const command = createGatewayCommand("/opt/openclaw/dist/index.js");
+    mocks.readCommand.mockResolvedValue(command);
+    mocks.buildGatewayInstallPlan.mockResolvedValue(command);
+    mocks.auditGatewayServiceConfig.mockResolvedValue(
+      createRecommendedServiceAudit(
+        "systemd-user-manager-stop-timeout",
+        "Host shutdown limits the Gateway drain to 5s",
+        { repair: "host" },
+      ),
+    );
+    const prompter = makeDoctorPrompts();
+    await runRepair(undefined, {}, prompter);
+    expectNoteContaining("Gateway drain to 5s", "Gateway service config");
+    expect(prompter.confirmRuntimeRepair).not.toHaveBeenCalled();
+    expect(mocks.install).not.toHaveBeenCalled();
+  });
+  it("does not offer to rewrite a legacy unit for controllers its user manager lacks", async () => {
+    await withTempDir("doctor-legacy-unit-", async (root) => {
+      await fs.writeFile(path.join(root, "package.json"), JSON.stringify({ name: "openclaw" }));
+      const command = createGatewayCommand(path.join(root, "dist/index.js"));
+      mocks.readCommand.mockResolvedValue(command);
+      mocks.readRuntime.mockResolvedValue({ status: "running" });
+      mocks.buildGatewayInstallPlan.mockResolvedValue(command);
+      mocks.auditGatewayServiceConfig.mockResolvedValue({
+        ...createRecommendedServiceAudit("systemd-exec-delegation", "User manager lacks io", {
+          repair: "host",
+        }),
+        definitionDrift: [
+          {
+            kind: "outdated",
+            key: "Service.Delegate",
+            current: null,
+            expected: "yes",
+            message: "Missing Delegate=yes",
+          },
+        ],
+      });
+      const prompter = makeDoctorPrompts();
+      await runRepair(undefined, {}, prompter);
+      expectNoteContaining("User manager lacks io", "Gateway service config");
+      expect(prompter.confirmRuntimeRepair).not.toHaveBeenCalled();
+      expect(mocks.install).not.toHaveBeenCalled();
+    });
+  });
+
+  it("reports pending runtime pin migration without rewriting the service", async () => {
+    const command = createGatewayCommand("/opt/openclaw/dist/index.js");
+    mocks.readCommand.mockResolvedValue(command);
+    mocks.buildGatewayInstallPlan.mockResolvedValue(command);
+    mocks.auditGatewayServiceConfig.mockResolvedValue({
+      ok: true,
+      issues: [],
+      runtimeNote: "Runtime pin migration pending; run openclaw doctor.",
+    });
+    await runRepair();
+    expectNoteContaining("Runtime pin migration pending", "Gateway runtime");
+    expect(mocks.resolveSystemNodeInfo).not.toHaveBeenCalled();
+    expect(mocks.install).not.toHaveBeenCalled();
+  });
+
+  it("skips service audit and rewrite for a non-default install identity", async () => {
+    mocks.isDefaultInstallIdentity.mockReturnValue(false);
+    await runRepair();
+    expect(mocks.readCommand).not.toHaveBeenCalled();
+    expect(mocks.auditGatewayServiceConfig).not.toHaveBeenCalled();
+    expectNoServiceWrite("stage", "install");
+    expectNoteContaining(
+      "service management skipped: non-default state dir or config path",
+      "Gateway",
+    );
+  });
+
+  it("reports an orphaned unsafe systemd backup without an active service command", async () => {
+    mocks.readCommand.mockResolvedValue(null);
+    mocks.auditGatewayServiceConfig.mockResolvedValue(
+      createRecommendedServiceAudit(
+        "systemd-unit-backup-unsafe",
+        "Systemd service backup exposes gateway credentials.",
+        { detail: "/home/test/.config/systemd/user/openclaw-gateway.service.bak" },
+      ),
+    );
+    await runRepair();
+    expect(mocks.auditGatewayServiceConfig).toHaveBeenCalledWith(
+      expect.objectContaining({ command: null, platform: process.platform }),
+    );
+    configNote("Systemd service backup exposes gateway credentials");
+    expectNoServiceWrite("stage", "install");
+  });
+
+  it("passes exec SecretRef policy into service token resolution", async () => {
+    setupGatewayTokenRepairScenario();
     const cfg: OpenClawConfig = {
       gateway: {
         auth: {
           mode: "token",
-          token: "config-token",
+          token: {
+            source: "exec",
+            provider: "execmain",
+            id: "gateway/token",
+          },
         },
       },
     };
-
-    await runRepair(cfg);
-
-    expect(mocks.auditGatewayServiceConfig).toHaveBeenCalledWith(
-      expect.objectContaining({
-        expectedGatewayToken: "config-token",
-      }),
-    );
-    expect(mocks.buildGatewayInstallPlan).toHaveBeenCalledWith(
-      expect.objectContaining({
-        config: expect.objectContaining({
-          gateway: expect.objectContaining({
-            auth: expect.objectContaining({
-              token: "config-token",
-            }),
-          }),
-        }),
-      }),
-    );
-    expect(mocks.replaceConfigFile).not.toHaveBeenCalled();
-    expect(mocks.stage).not.toHaveBeenCalled();
-    expect(mocks.install).toHaveBeenCalledTimes(1);
+    await runRepair(cfg, { allowExecSecretRefs: true });
+    expect(mocks.resolveGatewayAuthTokenForService).toHaveBeenCalledWith(cfg, process.env, {
+      allowExecSecretRefs: true,
+    });
   });
 
-  it("passes planned managed env keys into service audit for legacy inline secret detection", async () => {
-    mocks.readCommand.mockResolvedValue({
-      programArguments: gatewayProgramArguments,
-      environment: {
-        TAVILY_API_KEY: "old-inline-value",
-      },
-    });
-    mocks.buildGatewayInstallPlan.mockResolvedValue({
-      programArguments: gatewayProgramArguments,
-      workingDirectory: "/tmp",
-      environment: {
-        OPENCLAW_SERVICE_MANAGED_ENV_KEYS: "TAVILY_API_KEY",
-      },
-    });
+  it("reports failed Bun probes without runtime migration", async () => {
+    const command = createGatewayCommand(undefined, "/opt/bun");
+    mocks.readCommand.mockResolvedValue(command);
+    mocks.buildGatewayInstallPlan.mockResolvedValue(command);
     mocks.auditGatewayServiceConfig.mockResolvedValue({
       ok: false,
       issues: [
         {
-          code: "gateway-managed-env-embedded",
-          message: "Gateway service embeds managed environment values that should load at runtime.",
-          detail: "inline keys: TAVILY_API_KEY",
-          level: "recommended",
+          code: "gateway-runtime-probe-failed",
+          message: "Gateway service Bun runtime check failed.",
+          detail: "/opt/bun (cwd /root): EACCES",
         },
       ],
     });
-    mocks.install.mockResolvedValue(undefined);
-
-    await runRepair({ gateway: {} });
-
-    expect(mocks.auditGatewayServiceConfig).toHaveBeenCalledWith(
-      expect.objectContaining({
-        expectedManagedServiceEnvKeys: new Set(["TAVILY_API_KEY"]),
-      }),
-    );
-    expect(mocks.install).toHaveBeenCalledTimes(1);
+    const prompter = makeDoctorPrompts();
+    await runRepair(undefined, {}, prompter);
+    configNote("/opt/bun (cwd /root): EACCES");
+    expectNoNoteContaining("unsupported", "Gateway service config");
+    expect(mocks.resolveSystemNodeInfo).not.toHaveBeenCalled();
+    expect(prompter.confirmRuntimeRepair).toHaveBeenCalledTimes(0);
+    expect(mocks.install).toHaveBeenCalledTimes(0);
+    for (const [options] of mocks.buildGatewayInstallPlan.mock.calls) {
+      expect(options).toEqual(expect.objectContaining({ runtime: "bun", runtimePath: "/opt/bun" }));
+    }
   });
 
-  it("repairs gateway services whose pinned port differs from current config", async () => {
-    mocks.resolveGatewayPort.mockReturnValue(18888);
-    mocks.readCommand.mockResolvedValue({
-      programArguments: gatewayProgramArguments,
+  registerDoctorRuntimePinTests({ mocks, runRepair, createRecommendedServiceAudit });
+
+  it("migrates an unsupported Bun Gateway service to supported system Node", async () => {
+    const bunPath = "/home/test/.bun/bin/bun";
+    const systemNodePath = "/usr/bin/node";
+    mocks.readCommand.mockResolvedValue(createGatewayCommand(undefined, bunPath));
+    mocks.buildGatewayInstallPlan.mockImplementation(async ({ runtimePath }) => ({
+      programArguments: [runtimePath, ...gatewayProgramArguments.slice(1)],
       environment: {},
-    });
-    mocks.buildGatewayInstallPlan.mockResolvedValue({
-      programArguments: ["/usr/bin/node", "/usr/local/bin/openclaw", "gateway", "--port", "18888"],
-      workingDirectory: "/tmp",
-      environment: {},
-    });
-    mocks.auditGatewayServiceConfig.mockResolvedValue({
-      ok: false,
-      issues: [
-        {
-          code: "gateway-port-mismatch",
-          message: "Gateway service port does not match current gateway config.",
-          detail: "18789 -> 18888",
-          level: "recommended",
-        },
-      ],
-    });
-    mocks.install.mockResolvedValue(undefined);
-
-    await runRepair({ gateway: { port: 18888 } });
-
-    expect(mocks.auditGatewayServiceConfig).toHaveBeenCalledWith(
-      expect.objectContaining({
-        expectedPort: 18888,
-      }),
-    );
-    expect(mocks.install).toHaveBeenCalledWith(
-      expect.objectContaining({
-        programArguments: expect.arrayContaining(["18888"]),
-      }),
-    );
-  });
-
-  it("repairs gateway services with embedded proxy environment values", async () => {
-    mocks.readCommand.mockResolvedValue({
-      programArguments: gatewayProgramArguments,
-      environment: {
-        HTTP_PROXY: "http://proxy.local:7890",
-        HTTPS_PROXY: "https://proxy.local:7890",
-      },
-    });
-    mocks.buildGatewayInstallPlan.mockResolvedValue({
-      programArguments: gatewayProgramArguments,
-      workingDirectory: "/tmp",
-      environment: {},
-    });
-    mocks.auditGatewayServiceConfig.mockResolvedValue({
-      ok: false,
-      issues: [
-        {
-          code: "gateway-proxy-env-embedded",
-          message: "Gateway service embeds proxy environment values that should not be persisted.",
-          detail: "inline keys: HTTP_PROXY, HTTPS_PROXY",
-          level: "recommended",
-        },
-      ],
-    });
-    mocks.install.mockResolvedValue(undefined);
-
-    await runRepair({ gateway: {} });
-
-    expect(mocks.install).toHaveBeenCalledWith(
-      expect.objectContaining({
-        environment: expect.not.objectContaining({
-          HTTP_PROXY: expect.any(String),
-          HTTPS_PROXY: expect.any(String),
-        }),
-      }),
-    );
-  });
-
-  it("uses OPENCLAW_GATEWAY_TOKEN when config token is missing", async () => {
-    await withEnvAsync({ OPENCLAW_GATEWAY_TOKEN: "env-token" }, async () => {
-      setupGatewayTokenRepairScenario();
-
-      const cfg: OpenClawConfig = {
-        gateway: {},
-      };
-
-      await runRepair(cfg);
-
-      expect(mocks.auditGatewayServiceConfig).toHaveBeenCalledWith(
-        expect.objectContaining({
-          expectedGatewayToken: "env-token",
-        }),
-      );
-      expect(mocks.buildGatewayInstallPlan).toHaveBeenCalledWith(
-        expect.objectContaining({
-          config: expect.objectContaining({
-            gateway: expect.objectContaining({
-              auth: expect.objectContaining({
-                token: "env-token",
-              }),
-            }),
-          }),
-        }),
-      );
-      expect(mocks.replaceConfigFile).toHaveBeenCalledWith(
-        expect.objectContaining({
-          nextConfig: expect.objectContaining({
-            gateway: expect.objectContaining({
-              auth: expect.objectContaining({
-                token: "env-token",
-              }),
-            }),
-          }),
-          afterWrite: { mode: "auto" },
-        }),
-      );
-      expect(mocks.stage).not.toHaveBeenCalled();
-      expect(mocks.install).toHaveBeenCalledTimes(1);
-    });
-  });
-
-  it("does not flag entrypoint mismatch when symlink and realpath match", async () => {
-    setupGatewayEntrypointRepairScenario({
-      currentEntrypoint: "/Users/test/Library/pnpm/global/5/node_modules/openclaw/dist/index.js",
-      installEntrypoint:
-        "/Users/test/Library/pnpm/global/5/node_modules/.pnpm/openclaw@2026.3.12/node_modules/openclaw/dist/index.js",
-      realpath: async (value: string) => {
-        if (value.includes("/global/5/node_modules/openclaw/")) {
-          return value.replace(
-            "/global/5/node_modules/openclaw/",
-            "/global/5/node_modules/.pnpm/openclaw@2026.3.12/node_modules/openclaw/",
-          );
-        }
-        return value;
-      },
-    });
-
-    await runRepair({ gateway: {} });
-
-    expect(mocks.note).not.toHaveBeenCalledWith(
-      expect.stringContaining("Gateway service entrypoint does not match the current install."),
-      "Gateway service config",
-    );
-    expect(mocks.stage).not.toHaveBeenCalled();
-    expect(mocks.install).not.toHaveBeenCalled();
-  });
-
-  it("does not flag entrypoint mismatch when realpath fails but normalized absolute paths match", async () => {
-    setupGatewayEntrypointRepairScenario({
-      currentEntrypoint: "/opt/openclaw/../openclaw/dist/index.js",
-      installEntrypoint: "/opt/openclaw/dist/index.js",
-      realpathError: new Error("no realpath"),
-    });
-
-    await runRepair({ gateway: {} });
-
-    expect(mocks.note).not.toHaveBeenCalledWith(
-      expect.stringContaining("Gateway service entrypoint does not match the current install."),
-      "Gateway service config",
-    );
-    expect(mocks.stage).not.toHaveBeenCalled();
-    expect(mocks.install).not.toHaveBeenCalled();
-  });
-
-  it("keeps wrapper-managed gateway services aligned during entrypoint drift checks", async () => {
-    const wrapperPath = "/usr/local/bin/openclaw-doppler";
-    mocks.readCommand.mockResolvedValue({
-      programArguments: [wrapperPath, "gateway", "--port", "18789"],
-      environment: {
-        OPENCLAW_WRAPPER: wrapperPath,
-      },
-    });
-    mocks.auditGatewayServiceConfig.mockResolvedValue({
-      ok: true,
-      issues: [],
-    });
-    mocks.buildGatewayInstallPlan.mockImplementation(async ({ env }) => ({
-      programArguments: [env.OPENCLAW_WRAPPER, "gateway", "--port", "18789"],
-      environment: {
-        OPENCLAW_WRAPPER: env.OPENCLAW_WRAPPER,
-      },
     }));
-
-    await runRepair({ gateway: {} });
-
+    mocks.auditGatewayServiceConfig.mockResolvedValue(
+      createRecommendedServiceAudit("gateway-runtime-bun", "Bun runtime is unsupported"),
+    );
+    mocks.needsNodeRuntimeMigration.mockReturnValue(true);
+    mocks.resolveSystemNodeInfo.mockResolvedValue({
+      path: systemNodePath,
+      version: "24.22.1",
+      status: "supported",
+    });
+    await runRepair();
     expect(mocks.buildGatewayInstallPlan).toHaveBeenCalledWith(
+      expect.objectContaining({ runtime: "node", runtimePath: systemNodePath }),
+    );
+    expect(mocks.install).toHaveBeenCalledWith(
       expect.objectContaining({
-        env: expect.objectContaining({
-          OPENCLAW_WRAPPER: wrapperPath,
-        }),
-        existingEnvironment: expect.objectContaining({
-          OPENCLAW_WRAPPER: wrapperPath,
-        }),
+        programArguments: [systemNodePath, "/usr/local/bin/openclaw", "gateway", "--port", "18789"],
       }),
     );
-    expect(mocks.note).not.toHaveBeenCalledWith(
-      expect.stringContaining("Gateway service entrypoint does not match the current install."),
-      "Gateway service config",
-    );
-    expect(mocks.note).toHaveBeenCalledWith(
-      "Gateway service invokes OPENCLAW_WRAPPER: /usr/local/bin/openclaw-doppler",
-      "Gateway",
-    );
-    expect(mocks.stage).not.toHaveBeenCalled();
-    expect(mocks.install).not.toHaveBeenCalled();
   });
 
-  it("still flags entrypoint mismatch when canonicalized paths differ", async () => {
-    setupGatewayEntrypointRepairScenario({
-      currentEntrypoint:
-        "/Users/test/.nvm/versions/node/v22.0.0/lib/node_modules/openclaw/dist/index.js",
-      installEntrypoint: "/Users/test/Library/pnpm/global/5/node_modules/openclaw/dist/index.js",
-    });
-
-    await runRepair({ gateway: {} });
-
-    expect(mocks.note).toHaveBeenCalledWith(
-      expect.stringContaining("Gateway service entrypoint does not match the current install."),
-      "Gateway service config",
-    );
-    expect(mocks.stage).not.toHaveBeenCalled();
-    expect(mocks.install).toHaveBeenCalledTimes(1);
+  registerDoctorServiceDefaultsTests({
+    mocks,
+    gatewayProgramArguments,
+    runRepair,
+    mockProcessPlatform,
+    expectNoNoteContaining,
   });
+
+  registerDoctorGatewayTokenRepairTests({ runRepair, setupGatewayTokenRepairScenario });
+
+  it.each([
+    [
+      "an operator-owned managed key with a different embedded managed key",
+      "/usr/local/bin/openclaw",
+      { environment: { keys: ["MANAGED_A"] } },
+      "gateway-managed-env-embedded",
+    ],
+    [
+      "a file reset with an inline PATH issue",
+      "/usr/local/bin/openclaw",
+      { environment: { resetFiles: true } },
+      "gateway-path-missing",
+    ],
+  ] as const)(
+    "does not attribute unrelated repair issues to %s",
+    async (_, entrypoint, overrides, issue) => {
+      mockProcessPlatform("linux");
+      const embeddedManagedIssue = issue === "gateway-managed-env-embedded";
+      const managedDefinition = {
+        ...createGatewayCommand(entrypoint),
+        environment: embeddedManagedIssue
+          ? { MANAGED_B: "embedded-base-value" }
+          : { PATH: "/managed/bin" },
+      };
+      mocks.readCommand.mockResolvedValue({
+        ...managedDefinition,
+        workingDirectory: undefined,
+        environment:
+          "environment" in overrides && "keys" in overrides.environment
+            ? {
+                ...managedDefinition.environment,
+                [overrides.environment.keys[0]]: "operator-owned",
+              }
+            : managedDefinition.environment,
+        managedDefinition,
+        managedOverrides: overrides,
+      });
+      mocks.auditGatewayServiceConfig.mockResolvedValue(
+        createRecommendedServiceAudit(issue, "repair", {
+          environmentKeys: embeddedManagedIssue ? ["MANAGED_B"] : undefined,
+        }),
+      );
+      mocks.buildGatewayInstallPlan.mockResolvedValue({
+        ...createGatewayCommand(entrypoint),
+        ...(embeddedManagedIssue
+          ? { environment: { OPENCLAW_SERVICE_MANAGED_ENV_KEYS: "MANAGED_A,MANAGED_B" } }
+          : {}),
+        environmentValueSources: {
+          PATH: "inline",
+          OPENCLAW_GATEWAY_TOKEN: "inline",
+        },
+      });
+      await runRepair({ gateway: { auth: { token: "configured-token" } } });
+      expectNoNoteContaining("operator-owned systemd drop-in", "Gateway service config");
+      expect(mocks.install).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it("skips entrypoint rewrites for an active systemd unit", async () => {
     mockProcessPlatform("linux");
     mocks.readCommand.mockResolvedValue({
       ...createGatewayCommand("/opt/old-openclaw/dist/index.js"),
       sourcePath: "/etc/systemd/system/custom-gateway.service",
+      managedDefinition: createGatewayCommand("/opt/new-openclaw/dist/index.js"),
     });
-    mocks.auditGatewayServiceConfig.mockResolvedValue({
-      ok: true,
-      issues: [],
-    });
+    mocks.auditGatewayServiceConfig.mockResolvedValue({ ok: true, issues: [] });
     mocks.buildGatewayInstallPlan.mockResolvedValue({
       ...createGatewayCommand("/opt/new-openclaw/dist/index.js"),
       workingDirectory: "/tmp",
     });
-    mocks.isSystemdUnitActive.mockResolvedValue(true);
-
-    await runRepair({ gateway: {} });
-
+    mocks.isSystemdUnitActive.mockResolvedValue(ok(true));
+    await runRepair();
     expect(mocks.isSystemdUnitActive).toHaveBeenCalledWith(
       process.env,
       "custom-gateway.service",
       "system",
     );
-    expect(mocks.note).toHaveBeenCalledWith(
-      expect.stringContaining("skipped command/entrypoint rewrites"),
-      "Gateway service config",
-    );
-    expect(mocks.install).not.toHaveBeenCalled();
-    expect(mocks.stage).not.toHaveBeenCalled();
+    configNote("skipped command/entrypoint rewrites");
+    expectNoServiceWrite("install", "stage");
   });
 
-  it("repairs entrypoint drift when the systemd unit is stopped", async () => {
+  it("keeps a running service's retained Node split visible without promising doctor will move it", async () => {
     mockProcessPlatform("linux");
+    const entrypoint =
+      "/home/example/.nvm/versions/node/v24.16.0/lib/node_modules/openclaw/dist/index.js";
+    const nodePath = "/home/example/.nvm/versions/node/v24.22.1/bin/node";
     mocks.readCommand.mockResolvedValue({
-      ...createGatewayCommand("/opt/old-openclaw/dist/index.js"),
-      sourcePath: "/home/test/.config/systemd/user/custom-gateway.service",
+      ...createGatewayCommand(entrypoint, nodePath),
+      sourcePath: "/home/example/.config/systemd/user/openclaw-gateway.service",
     });
-    mocks.auditGatewayServiceConfig.mockResolvedValue({
-      ok: true,
-      issues: [],
-    });
+    mocks.auditGatewayServiceConfig.mockResolvedValue(
+      createRecommendedServiceAudit(
+        "gateway-node-prefix-skew",
+        "Gateway Node v24.22.1 (/home/example/.nvm/versions/node/v24.22.1) does not own this install (v24.16.0 at /home/example/.nvm/versions/node/v24.16.0). Removing the install's Node version stops the gateway before OpenClaw can start.",
+      ),
+    );
     mocks.buildGatewayInstallPlan.mockResolvedValue({
-      ...createGatewayCommand("/opt/new-openclaw/dist/index.js"),
+      ...createGatewayCommand(entrypoint, nodePath),
       workingDirectory: "/tmp",
     });
-    mocks.isSystemdUnitActive.mockResolvedValue(false);
-
-    await runRepair({ gateway: {} });
-
-    expect(mocks.isSystemdUnitActive).toHaveBeenCalledWith(
-      process.env,
-      "custom-gateway.service",
-      "user",
+    mocks.isSystemdUnitActive.mockResolvedValue(ok(true));
+    await runRepair();
+    configNote("does not own this install");
+    configNote("Doctor keeps this supported Node");
+    configNote(
+      "openclaw gateway install --runtime-path /home/example/.nvm/versions/node/v24.16.0/bin/node --force",
     );
-    expect(mocks.install).toHaveBeenCalledTimes(1);
-    expect(mocks.stage).not.toHaveBeenCalled();
+    expectNoNoteContaining("doctor --fix` to point", "Gateway service config");
+    expectNoServiceWrite("install", "stage");
   });
 
-  it("leaves all service metadata unchanged when an active unit has command drift plus other issues", async () => {
+  it.each([true, false])(
+    "keeps symlinked package identity in Doctor advice (active=%s)",
+    async (active) => {
+      mockProcessPlatform("linux");
+      const actualFs = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+      fsMocks.realpath.mockImplementation(actualFs.realpath);
+      await withTempDir("openclaw-doctor-node-symlink-", async (root) => {
+        const nodePath = path.join(root, ".nvm/versions/node/v24.22.1/bin/node");
+        const linkedEntry = path.join(
+          root,
+          ".nvm/versions/node/v24.22.1/lib/node_modules/openclaw/dist/index.js",
+        );
+        const realEntry = path.join(
+          root,
+          ".nvm/versions/node/v24.16.0/lib/node_modules/openclaw/dist/index.js",
+        );
+        for (const file of [nodePath, realEntry]) {
+          await fs.mkdir(path.dirname(file), { recursive: true });
+          await fs.writeFile(file, "");
+        }
+        await fs.mkdir(path.dirname(linkedEntry), { recursive: true });
+        await fs.symlink(realEntry, linkedEntry);
+        const command = {
+          ...createGatewayCommand(linkedEntry, nodePath),
+          sourcePath: path.join(root, ".config/systemd/user/openclaw-gateway.service"),
+        };
+        mocks.readCommand.mockResolvedValue(command);
+        mocks.buildGatewayInstallPlan.mockResolvedValue(command);
+        mocks.auditGatewayServiceConfig.mockResolvedValue(
+          createRecommendedServiceAudit(
+            "gateway-node-prefix-skew",
+            "Gateway Node versions are split.",
+          ),
+        );
+        mocks.isSystemdUnitActive.mockResolvedValue(ok(active));
+        await runRepair();
+        const title = active ? "Gateway service config" : "Gateway service repair preview";
+        expectNoteContaining("gateway install --runtime-path", title);
+        expectNoteContaining(
+          `${root.replaceAll("\\", "/")}/.nvm/versions/node/v24.16.0/bin/node`,
+          title,
+        );
+      });
+    },
+  );
+
+  it("points a running service at doctor when the plan selects the install Node", async () => {
+    mockProcessPlatform("linux");
+    const entrypoint =
+      "/home/example/.nvm/versions/node/v24.16.0/lib/node_modules/openclaw/dist/index.js";
+    const serviceNode = "/home/example/.nvm/versions/node/v24.22.1/bin/node";
+    const installNode = "/home/example/.nvm/versions/node/v24.16.0/bin/node";
+    mocks.readCommand.mockResolvedValue({
+      ...createGatewayCommand(entrypoint, serviceNode),
+      sourcePath: "/home/example/.config/systemd/user/openclaw-gateway.service",
+    });
+    mocks.auditGatewayServiceConfig.mockResolvedValue(
+      createRecommendedServiceAudit(
+        "gateway-node-prefix-skew",
+        "Gateway Node versions are split across nvm directories.",
+      ),
+    );
+    mocks.buildGatewayInstallPlan.mockResolvedValue({
+      ...createGatewayCommand(entrypoint, installNode),
+      workingDirectory: "/tmp",
+    });
+    mocks.isSystemdUnitActive.mockResolvedValue(ok(true));
+    await runRepair();
+    configNote("openclaw doctor --fix");
+    configNote(installNode);
+    expectNoNoteContaining("reinstalls that Node", "Gateway service config");
+    expectNoServiceWrite("install", "stage");
+  });
+
+  it.each([
+    {
+      name: "retained supported Node",
+      pin: undefined,
+      nodePath: "/home/example/.nvm/versions/node/v24.22.1/bin/node",
+      remains: "Doctor keeps this supported Node",
+    },
+    {
+      name: "explicit runtime pin",
+      pin: "/home/example/.nvm/versions/node/v24.22.1/bin/node",
+      nodePath: "/home/example/.nvm/versions/node/v24.22.1/bin/node",
+      remains: "explicit runtime pin",
+    },
+  ])(
+    "reinstalls a stopped service on the $name and says the split remains",
+    async ({ pin, nodePath, remains }) => {
+      mockProcessPlatform("linux");
+      const entrypoint =
+        "/home/example/.nvm/versions/node/v24.16.0/lib/node_modules/openclaw/dist/index.js";
+      if (pin) {
+        pinSnapshotMock.mockReturnValue({
+          revision: "prior",
+          stored: true,
+          pin: { runtime: "node", path: pin },
+        });
+      }
+      const command = {
+        ...createGatewayCommand(entrypoint, nodePath),
+        sourcePath: "/home/example/.config/systemd/user/openclaw-gateway.service",
+      };
+      mocks.readCommand.mockResolvedValue(command);
+      mocks.auditGatewayServiceConfig.mockResolvedValue(
+        createRecommendedServiceAudit(
+          "gateway-node-prefix-skew",
+          "Gateway Node versions are split across nvm directories.",
+        ),
+      );
+      mocks.buildGatewayInstallPlan.mockResolvedValue({
+        ...createGatewayCommand(entrypoint, nodePath),
+        workingDirectory: "/tmp",
+      });
+      mocks.isSystemdUnitActive.mockResolvedValue(ok(false));
+      await runRepair();
+      expectNoteContaining(remains, "Gateway service repair preview");
+      expectNoteContaining(
+        "openclaw gateway install --runtime-path /home/example/.nvm/versions/node/v24.16.0/bin/node --force",
+        "Gateway service repair preview",
+      );
+      expect(mocks.install).toHaveBeenCalledWith(
+        expect.objectContaining({
+          programArguments: [nodePath, entrypoint, "gateway", "--port", "18789"],
+        }),
+      );
+    },
+  );
+
+  it.each([
+    ["command", { launcher: "command" as const }, "gateway-port-mismatch"],
+    ["directory", { launcher: "working-directory" as const }, "gateway-entrypoint-mismatch"],
+    ["environment", { environment: { keys: ["tavily_api_key"] } }, "gateway-managed-env-embedded"],
+    ["lowercase proxy", { environment: { keys: ["https_proxy"] } }, "gateway-proxy-env-embedded"],
+    ["file-backed token reset", { environment: { resetFiles: true } }, "gateway-token-mismatch"],
+    ["future inline PATH reset", { environment: { resetInline: true } }, "gateway-path-missing"],
+  ])(
+    "does not rewrite a stopped service controlled by a %s drop-in",
+    async (_, overrides, issue) => {
+      mockProcessPlatform("linux");
+      const fileReset = "environment" in overrides && "resetFiles" in overrides.environment;
+      const managedDefinition = {
+        ...createGatewayCommand("/usr/local/bin/openclaw"),
+        environment: { TAVILY_API_KEY: "same-value", https_proxy: "http://proxy.local" },
+      };
+      mocks.readCommand.mockResolvedValue({
+        ...managedDefinition,
+        sourcePath: "/home/test/.config/systemd/user/custom-gateway.service",
+        managedDefinition,
+        managedOverrides: overrides,
+      });
+      mocks.auditGatewayServiceConfig.mockResolvedValue(
+        createRecommendedServiceAudit(issue, "repair", {
+          environmentKeys:
+            issue === "gateway-proxy-env-embedded" ? ["https_proxy"] : ["TAVILY_API_KEY"],
+        }),
+      );
+      mocks.buildGatewayInstallPlan.mockResolvedValue({
+        ...managedDefinition,
+        environment: {
+          PATH: "/usr/bin",
+          OPENCLAW_GATEWAY_TOKEN: "future-managed-token",
+          OPENCLAW_SERVICE_MANAGED_ENV_KEYS: "TAVILY_API_KEY",
+        },
+        environmentValueSources: {
+          PATH: "inline",
+          OPENCLAW_GATEWAY_TOKEN: fileReset ? "file" : "inline",
+          tavily_api_key: fileReset ? "file" : "inline",
+        },
+      });
+      await runRepair();
+      configNote("operator-owned systemd drop-in");
+      configNote("systemctl --user cat custom-gateway.service");
+      expectNoServiceWrite("writeConfig", "install", "stage");
+    },
+  );
+
+  it("leaves service metadata unchanged when the activity query fails alongside command drift", async () => {
     mockProcessPlatform("linux");
     mocks.readCommand.mockResolvedValue({
       programArguments: ["/usr/bin/openclaw", "run"],
@@ -640,415 +717,192 @@ describe("maybeRepairGatewayServiceConfig", () => {
         },
       ],
     });
-    mocks.buildGatewayInstallPlan.mockResolvedValue({
-      programArguments: gatewayProgramArguments,
-      workingDirectory: "/tmp",
-      environment: {},
-    });
-    mocks.isSystemdUnitActive.mockResolvedValue(true);
-
+    mocks.buildGatewayInstallPlan.mockResolvedValue(createGatewayInstallPlanFixture());
+    mocks.isSystemdUnitActive.mockResolvedValue(err("Failed to connect to bus: Permission denied"));
     await runRepair({ gateway: { port: 18888 } });
-
-    expect(mocks.note).toHaveBeenCalledWith(
-      expect.stringContaining("Gateway service port does not match current gateway config."),
-      "Gateway service config",
-    );
-    expect(mocks.note).toHaveBeenCalledWith(
-      expect.stringContaining("leaving supervisor metadata unchanged"),
-      "Gateway service config",
-    );
-    expect(mocks.install).not.toHaveBeenCalled();
-    expect(mocks.stage).not.toHaveBeenCalled();
+    configNote("Gateway service port does not match current gateway config.");
+    configNote("supervisor metadata unchanged");
+    configNote("Service command does not include");
+    configNote("Failed to connect to bus: Permission denied");
+    configNote("systemctl --user status openclaw-gateway.service");
+    expectNoNoteContaining("is running;", "Gateway service config");
+    expectNoServiceWrite("writeConfig", "install", "stage");
   });
 
-  it("repairs entrypoint mismatch in non-interactive fix mode", async () => {
-    setupGatewayEntrypointRepairScenario({
-      currentEntrypoint: "/Users/test/Library/npm/node_modules/openclaw/dist/entry.js",
-      installEntrypoint: "/Users/test/Library/npm/node_modules/openclaw/dist/index.js",
-      installWorkingDirectory: "/tmp",
-    });
-
-    await runNonInteractiveRepair({
-      cfg: { gateway: {} },
-      updateInProgress: false,
-    });
-
-    expect(mocks.note).toHaveBeenCalledWith(
-      expect.stringContaining("Gateway service entrypoint does not match the current install."),
-      "Gateway service config",
+  it("skips entrypoint rewrite in non-interactive fix mode", async () => {
+    setupGatewayEntrypointRepairScenario(
+      "/Users/test/Library/npm/node_modules/openclaw/dist/entry.js",
+      "/Users/test/Library/npm/node_modules/openclaw/dist/index.js",
     );
-    expect(mocks.stage).not.toHaveBeenCalled();
-    expect(mocks.install).toHaveBeenCalledTimes(1);
-  });
 
-  it("stages service config repairs during non-interactive update repairs", async () => {
-    setupGatewayEntrypointRepairScenario({
-      currentEntrypoint: "/Users/test/Library/npm/node_modules/openclaw/dist/entry.js",
-      installEntrypoint: "/Users/test/Library/npm/node_modules/openclaw/dist/index.js",
-      installWorkingDirectory: "/tmp",
-    });
-
-    await runNonInteractiveRepair({
-      cfg: { gateway: {} },
-      updateInProgress: true,
-    });
-
-    expect(mocks.note).toHaveBeenCalledWith(
-      expect.stringContaining("Gateway service entrypoint does not match the current install."),
-      "Gateway service config",
-    );
-    expect(mocks.stage).toHaveBeenCalledTimes(1);
-    expect(mocks.install).not.toHaveBeenCalled();
-  });
-
-  it("treats SecretRef-managed gateway token as non-persisted service state", async () => {
-    mocks.readCommand.mockResolvedValue({
-      programArguments: gatewayProgramArguments,
-      environment: {
-        OPENCLAW_GATEWAY_TOKEN: "stale-token",
-      },
-    });
-    mocks.auditGatewayServiceConfig.mockResolvedValue({
-      ok: false,
-      issues: [],
-    });
-    mocks.buildGatewayInstallPlan.mockResolvedValue({
-      programArguments: gatewayProgramArguments,
-      workingDirectory: "/tmp",
-      environment: {},
-    });
-    mocks.install.mockResolvedValue(undefined);
-
-    const cfg: OpenClawConfig = {
-      gateway: {
-        auth: {
-          mode: "token",
-          token: {
-            source: "env",
-            provider: "default",
-            id: "OPENCLAW_GATEWAY_TOKEN",
-          },
-        },
-      },
-    };
-
-    await runRepair(cfg);
-
-    expect(mocks.auditGatewayServiceConfig).toHaveBeenCalledWith(
-      expect.objectContaining({
-        expectedGatewayToken: undefined,
+    Object.defineProperty(process.stdin, "isTTY", { value: false, configurable: true });
+    delete process.env.OPENCLAW_UPDATE_IN_PROGRESS;
+    await maybeRepairGatewayServiceConfig(
+      { gateway: {} },
+      "local",
+      makeDoctorIo(),
+      createDoctorPrompter({
+        runtime: makeDoctorIo(),
+        options: { repair: true, nonInteractive: true },
       }),
+      { writeConfig: mocks.writeConfig },
     );
-    expect(mocks.buildGatewayInstallPlan).toHaveBeenCalledWith(
-      expect.objectContaining({
-        config: cfg,
-      }),
-    );
-    expect(mocks.stage).not.toHaveBeenCalled();
-    expect(mocks.install).toHaveBeenCalledTimes(1);
-  });
-
-  it("falls back to embedded service token when config and env tokens are missing", async () => {
-    await withEnvAsync(
-      {
-        OPENCLAW_GATEWAY_TOKEN: undefined,
-      },
-      async () => {
-        setupGatewayTokenRepairScenario();
-
-        const cfg: OpenClawConfig = {
-          gateway: {},
-        };
-
-        await runRepair(cfg);
-
-        expect(mocks.auditGatewayServiceConfig).toHaveBeenCalledWith(
-          expect.objectContaining({
-            expectedGatewayToken: undefined,
-          }),
-        );
-        expect(mocks.replaceConfigFile).toHaveBeenCalledWith(
-          expect.objectContaining({
-            nextConfig: expect.objectContaining({
-              gateway: expect.objectContaining({
-                auth: expect.objectContaining({
-                  token: "stale-token",
-                }),
-              }),
-            }),
-            afterWrite: { mode: "auto" },
-          }),
-        );
-        expect(mocks.buildGatewayInstallPlan).toHaveBeenCalledWith(
-          expect.objectContaining({
-            config: expect.objectContaining({
-              gateway: expect.objectContaining({
-                auth: expect.objectContaining({
-                  token: "stale-token",
-                }),
-              }),
-            }),
-          }),
-        );
-        expect(mocks.stage).not.toHaveBeenCalled();
-        expect(mocks.install).toHaveBeenCalledTimes(1);
-      },
-    );
-  });
-
-  it("does not persist embedded service tokens during non-interactive update repairs", async () => {
-    Object.defineProperty(process.stdin, "isTTY", {
-      value: false,
-      configurable: true,
-    });
-    process.env.OPENCLAW_UPDATE_IN_PROGRESS = "1";
-
-    await withEnvAsync(
-      {
-        OPENCLAW_GATEWAY_TOKEN: undefined,
-      },
-      async () => {
-        setupGatewayTokenRepairScenario();
-
-        const cfg: OpenClawConfig = {
-          gateway: {},
-        };
-
-        await maybeRepairGatewayServiceConfig(
-          cfg,
-          "local",
-          makeDoctorIo(),
-          createDoctorPrompter({
-            runtime: makeDoctorIo(),
-            options: {
-              repair: true,
-              nonInteractive: true,
-            },
-          }),
-        );
-
-        expect(mocks.replaceConfigFile).not.toHaveBeenCalled();
-        expect(mocks.stage).toHaveBeenCalledTimes(1);
-        expect(mocks.install).not.toHaveBeenCalled();
-      },
-    );
+    configNote("Gateway service entrypoint does not match the current install.");
+    configNote("openclaw gateway install --force");
+    expectNoServiceWrite("stage", "install");
   });
 
   it("does not persist EnvironmentFile-backed service tokens into config", async () => {
-    await withEnvAsync(
-      {
-        OPENCLAW_GATEWAY_TOKEN: undefined,
-      },
-      async () => {
-        mocks.readCommand.mockResolvedValue({
-          programArguments: gatewayProgramArguments,
-          environment: {
-            OPENCLAW_GATEWAY_TOKEN: "env-file-token",
-          },
-          environmentValueSources: {
-            OPENCLAW_GATEWAY_TOKEN: "file",
-          },
-        });
-        mocks.auditGatewayServiceConfig.mockResolvedValue({
-          ok: false,
-          issues: [],
-        });
-        mocks.buildGatewayInstallPlan.mockResolvedValue({
-          programArguments: gatewayProgramArguments,
-          workingDirectory: "/tmp",
-          environment: {},
-        });
-        mocks.install.mockResolvedValue(undefined);
-
-        const cfg: OpenClawConfig = {
-          gateway: {},
-        };
-
-        await runRepair(cfg);
-
-        expect(mocks.replaceConfigFile).not.toHaveBeenCalled();
-        expect(mocks.buildGatewayInstallPlan).toHaveBeenCalledWith(
-          expect.objectContaining({
-            config: cfg,
-          }),
-        );
-        expect(mocks.stage).not.toHaveBeenCalled();
-      },
+    mocks.readCommand.mockResolvedValue({
+      programArguments: gatewayProgramArguments,
+      environment: { OPENCLAW_GATEWAY_TOKEN: "env-file-token" },
+      environmentValueSources: { OPENCLAW_GATEWAY_TOKEN: "file" },
+    });
+    mocks.auditGatewayServiceConfig.mockResolvedValue({ ok: false, issues: [] });
+    mocks.buildGatewayInstallPlan.mockResolvedValue(createGatewayInstallPlanFixture());
+    mocks.install.mockResolvedValue(undefined);
+    const cfg: OpenClawConfig = { gateway: {} };
+    await runRepair(cfg);
+    expectNoServiceWrite("writeConfig", "stage");
+    expect(mocks.buildGatewayInstallPlan).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({ config: cfg }),
     );
   });
 
-  it("reports service config drift but skips service rewrite when service repair policy is external", async () => {
+  it("reports service config drift but skips repair when externally managed", async () => {
     await withEnvAsync({ OPENCLAW_SERVICE_REPAIR_POLICY: "external" }, async () => {
-      setupGatewayEntrypointRepairScenario({
-        currentEntrypoint: "/Users/test/Library/npm/node_modules/openclaw/dist/entry.js",
-        installEntrypoint: "/Users/test/Library/npm/node_modules/openclaw/dist/index.js",
-        installWorkingDirectory: "/tmp",
-      });
-
-      await runRepair({ gateway: {} });
-
-      expect(mocks.auditGatewayServiceConfig).toHaveBeenCalledTimes(1);
+      setupGatewayEntrypointRepairScenario(
+        "/Users/test/Library/npm/node_modules/openclaw/dist/entry.js",
+        "/Users/test/Library/npm/node_modules/openclaw/dist/index.js",
+      );
+      const prompter = makeDoctorPrompts();
+      await runRepair(undefined, {}, prompter);
+      expect(mocks.auditGatewayServiceConfig).toHaveBeenCalledOnce();
+      configNote("Gateway service entrypoint does not match the current install.");
       expect(mocks.note).toHaveBeenCalledWith(
-        expect.stringContaining("Gateway service entrypoint does not match the current install."),
+        formatServiceRepairDeferredNote("external"),
         "Gateway service config",
       );
-      expect(mocks.note).toHaveBeenCalledWith(
-        EXTERNAL_SERVICE_REPAIR_NOTE,
-        "Gateway service config",
+      expect(prompter.confirmRuntimeRepair).not.toHaveBeenCalled();
+      expect(mocks.writeConfig).not.toHaveBeenCalled();
+      expectNoServiceWrite("stage", "install");
+    });
+  });
+
+  it("warns when the gateway service entrypoint resolves to a source checkout", async () => {
+    await withSourceCheckout(async (entrypoint) => {
+      mocks.readCommand.mockResolvedValue(createGatewayCommand(entrypoint));
+      mocks.auditGatewayServiceConfig.mockResolvedValue({ ok: true, issues: [] });
+      mocks.buildGatewayInstallPlan.mockResolvedValue(createGatewayCommand(entrypoint));
+      await runRepair();
+      configNote("resolves to a source checkout");
+      configNote(
+        "Run `openclaw gateway install --force` from the intended package install to replace the gateway service definition.",
       );
-      expect(mocks.replaceConfigFile).not.toHaveBeenCalled();
-      expect(mocks.stage).not.toHaveBeenCalled();
+      expectNoNoteContaining("openclaw doctor --fix", "Gateway service config");
       expect(mocks.install).not.toHaveBeenCalled();
     });
   });
 });
 
-describe("maybeScanExtraGatewayServices", () => {
+describe("maybeResolveDuelingSystemdGatewayScopes", () => {
+  const duelingInstallation = {
+    kind: "dueling" as const,
+    user: {
+      scope: "user" as const,
+      unitName: "openclaw-gateway.service",
+      unitPath: "/home/test/.config/systemd/user/openclaw-gateway.service",
+    },
+    system: {
+      scope: "system" as const,
+      unitName: "openclaw-gateway.service",
+      unitPath: "/etc/systemd/system/openclaw-gateway.service",
+    },
+  };
+
   beforeEach(() => {
+    pinSnapshotMock.mockReset().mockReturnValue({ revision: "empty", stored: false });
     vi.clearAllMocks();
-    mocks.findExtraGatewayServices.mockResolvedValue([]);
+    mocks.writeConfig.mockReset().mockImplementation(async (nextConfig) => nextConfig);
+    mockProcessPlatform("linux");
+    mocks.findSystemdGatewayInstallation.mockResolvedValue(duelingInstallation);
+    mocks.isSystemUnitActiveAndEnabled.mockResolvedValue(true);
     mocks.renderGatewayServiceCleanupHints.mockReturnValue([]);
-    mocks.isSystemdUnitActive.mockResolvedValue(false);
-    mocks.uninstallLegacySystemdUnits.mockResolvedValue([]);
+    delete process.env.OPENCLAW_SERVICE_REPAIR_POLICY;
   });
 
   afterEach(() => {
     mockProcessPlatform(originalPlatform);
+    delete process.env.OPENCLAW_SERVICE_REPAIR_POLICY;
   });
 
-  it("ignores inactive non-legacy Linux gateway-like services", async () => {
-    mockProcessPlatform("linux");
-    mocks.findExtraGatewayServices.mockResolvedValue([
-      {
-        platform: "linux",
-        label: "custom-gateway.service",
-        detail: "unit: /home/test/.config/systemd/user/custom-gateway.service",
-        scope: "user",
-        legacy: false,
-      },
-    ]);
-    mocks.isSystemdUnitActive.mockResolvedValue(false);
-
-    await maybeScanExtraGatewayServices({ deep: false }, makeDoctorIo(), makeDoctorPrompts());
-
-    expect(mocks.isSystemdUnitActive).toHaveBeenCalledWith(
-      process.env,
-      "custom-gateway.service",
-      "user",
-    );
-    expect(mocks.note).not.toHaveBeenCalledWith(
-      expect.stringContaining("custom-gateway.service"),
-      "Other gateway-like services detected",
-    );
-  });
-
-  it("reports active non-legacy Linux gateway-like services", async () => {
-    mockProcessPlatform("linux");
-    mocks.findExtraGatewayServices.mockResolvedValue([
-      {
-        platform: "linux",
-        label: "custom-gateway.service",
-        detail: "unit: /etc/systemd/system/custom-gateway.service",
-        scope: "system",
-        legacy: false,
-      },
-    ]);
-    mocks.isSystemdUnitActive.mockResolvedValue(true);
-
-    await maybeScanExtraGatewayServices({ deep: true }, makeDoctorIo(), makeDoctorPrompts());
-
-    expect(mocks.isSystemdUnitActive).toHaveBeenCalledWith(
-      process.env,
-      "custom-gateway.service",
-      "system",
-    );
-    expect(mocks.note).toHaveBeenCalledWith(
-      expect.stringContaining("custom-gateway.service"),
-      "Other gateway-like services detected",
-    );
-  });
-
-  it("removes legacy Linux user systemd services", async () => {
-    mockProcessPlatform("linux");
-    mocks.findExtraGatewayServices.mockResolvedValue([
-      {
-        platform: "linux",
-        label: "clawdbot-gateway.service",
-        detail: "unit: /home/test/.config/systemd/user/clawdbot-gateway.service",
-        scope: "user",
-        legacy: true,
-      },
-    ]);
-    mocks.uninstallLegacySystemdUnits.mockResolvedValue([
-      {
-        name: "clawdbot-gateway",
-        unitPath: "/home/test/.config/systemd/user/clawdbot-gateway.service",
-        enabled: true,
-        exists: true,
-      },
-    ]);
-
-    const runtime = { log: vi.fn(), error: vi.fn(), exit: vi.fn() };
-    const prompter = {
-      confirm: vi.fn(),
-      confirmAutoFix: vi.fn(),
-      confirmAggressiveAutoFix: vi.fn(),
-      confirmRuntimeRepair: vi.fn().mockResolvedValue(true),
-      select: vi.fn(),
-      shouldRepair: false,
-      shouldForce: false,
-      repairMode: {
-        shouldRepair: false,
-        shouldForce: false,
-        nonInteractive: false,
-        canPrompt: true,
-        updateInProgress: false,
-      },
-    };
-
-    await maybeScanExtraGatewayServices({ deep: false }, runtime, prompter);
-
-    expect(mocks.uninstallLegacySystemdUnits).toHaveBeenCalledTimes(1);
-    expect(mocks.uninstallLegacySystemdUnits).toHaveBeenCalledWith({
-      env: process.env,
-      stdout: process.stdout,
+  it.each([
+    [true, "Cleanup of openclaw-gateway.service completed."],
+    [false, "systemctl --user disable --now openclaw-gateway.service"],
+  ] as const)("reports user-unit removal with disabled=%s", async (disabled, message) => {
+    mocks.uninstallUserSystemdGatewayUnit.mockResolvedValue({
+      unitName: "openclaw-gateway.service",
+      unitPath: duelingInstallation.user.unitPath,
+      removed: true,
+      disabled,
     });
+    const runtime = makeDoctorIo();
+    await maybeResolveDuelingSystemdGatewayScopes(runtime, makeDoctorPrompts());
+    expect(runtime.log).toHaveBeenCalledWith(expect.stringContaining(message));
+    if (disabled) {
+      expect(mocks.uninstallUserSystemdGatewayUnit).toHaveBeenCalledTimes(1);
+    } else {
+      expect(runtime.log).not.toHaveBeenCalledWith(expect.stringContaining("sole gateway manager"));
+    }
+  });
+
+  it("emits cleanup hints and does not remove anything when declined", async () => {
+    mocks.renderGatewayServiceCleanupHints.mockReturnValue([
+      "systemctl --user disable --now openclaw-gateway.service",
+      "rm ~/.config/systemd/user/openclaw-gateway.service",
+    ]);
+    const prompter = makeDoctorPrompts();
+    prompter.confirmRuntimeRepair = vi.fn().mockResolvedValue(false);
+    await maybeResolveDuelingSystemdGatewayScopes(makeDoctorIo(), prompter);
+    expect(mocks.uninstallUserSystemdGatewayUnit).not.toHaveBeenCalled();
+    expect(mocks.renderGatewayServiceCleanupHints).toHaveBeenCalled();
+  });
+
+  it("skips removal and repair confirmation when externally supervised", async () => {
+    const prompter = makeDoctorPrompts();
+    await withEnvAsync({ OPENCLAW_SUPERVISOR_MODE: "external" }, async () => {
+      await maybeResolveDuelingSystemdGatewayScopes(makeDoctorIo(), prompter);
+    });
+    expect(prompter.confirmRuntimeRepair).not.toHaveBeenCalled();
+    expect(mocks.uninstallUserSystemdGatewayUnit).not.toHaveBeenCalled();
     expect(mocks.note).toHaveBeenCalledWith(
-      expect.stringContaining("clawdbot-gateway.service"),
-      "Legacy gateway removed",
-    );
-    expect(runtime.log).toHaveBeenCalledWith(
-      "Legacy gateway services removed. Installing OpenClaw gateway next.",
+      formatServiceRepairDeferredNote("external"),
+      "Gateway cleanup skipped",
     );
   });
 
-  it("reports legacy services but skips cleanup when service repair policy is external", async () => {
-    await withEnvAsync({ OPENCLAW_SERVICE_REPAIR_POLICY: "external" }, async () => {
-      mocks.findExtraGatewayServices.mockResolvedValue([
-        {
-          platform: "linux",
-          label: "clawdbot-gateway.service",
-          detail: "unit: /home/test/.config/systemd/user/clawdbot-gateway.service",
-          scope: "user",
-          legacy: true,
-        },
-      ]);
+  it("fails closed when the system unit ownership probe errors", async () => {
+    mocks.isSystemUnitActiveAndEnabled.mockRejectedValue(new Error("systemctl wedged"));
+    const prompter = makeDoctorPrompts();
+    await maybeResolveDuelingSystemdGatewayScopes(makeDoctorIo(), prompter);
+    expect(prompter.confirmRuntimeRepair).not.toHaveBeenCalled();
+    expect(mocks.uninstallUserSystemdGatewayUnit).not.toHaveBeenCalled();
+  });
 
-      const runtime = { log: vi.fn(), error: vi.fn(), exit: vi.fn() };
-      await maybeScanExtraGatewayServices({ deep: false }, runtime, makeDoctorPrompts());
-
-      expect(mocks.note).toHaveBeenCalledWith(
-        expect.stringContaining("clawdbot-gateway.service"),
-        "Other gateway-like services detected",
-      );
-      expect(mocks.note).toHaveBeenCalledWith(
-        EXTERNAL_SERVICE_REPAIR_NOTE,
-        "Legacy gateway cleanup skipped",
-      );
-      expect(mocks.uninstallLegacySystemdUnits).not.toHaveBeenCalled();
-      expect(runtime.log).not.toHaveBeenCalledWith(
-        "Legacy gateway services removed. Installing OpenClaw gateway next.",
-      );
+  it("does nothing for a single-scope (user-only) install", async () => {
+    mocks.findSystemdGatewayInstallation.mockResolvedValue({
+      kind: "user",
+      user: duelingInstallation.user,
     });
+    await maybeResolveDuelingSystemdGatewayScopes(makeDoctorIo(), makeDoctorPrompts());
+    expect(mocks.uninstallUserSystemdGatewayUnit).not.toHaveBeenCalled();
+  });
+
+  it("does nothing on non-Linux platforms", async () => {
+    mockProcessPlatform("darwin");
+    await maybeResolveDuelingSystemdGatewayScopes(makeDoctorIo(), makeDoctorPrompts());
+    expect(mocks.findSystemdGatewayInstallation).not.toHaveBeenCalled();
+    expect(mocks.uninstallUserSystemdGatewayUnit).not.toHaveBeenCalled();
   });
 });
